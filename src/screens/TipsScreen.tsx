@@ -13,6 +13,11 @@ import { EnergyTip } from '../types';
 import { formatEnergy } from '../utils/energy';
 import { speakEnergyTip, stopSpeaking } from '../utils/voice';
 import { Typography, Spacing, Radius, Shadows } from '../theme';
+import ScopePicker from '../components/ScopePicker';
+import BasisPill from '../components/BasisPill';
+import { Pill } from '../components/ui';
+import { HOME_SCOPE, normalizeScope, scopeLabel } from '../utils/spaces';
+import { inTipScope, tipRoom } from '../utils/tipsScope';
 
 type Priority = EnergyTip['priority'];
 
@@ -26,12 +31,17 @@ const PRIORITY_GROUPS: { priority: Priority; title: string }[] = [
   { priority: 'low', title: 'Low Priority' },
 ];
 
-const describeTip = (tip: EnergyTip, priorityTitle: string) =>
+// Room-level tips (about a room, not one device) are sized from the usual-hours profile
+const isRoomTip = (tip: EnergyTip) => Boolean(tip.roomId && !tip.applianceId);
+
+const describeTip = (tip: EnergyTip, priorityTitle: string, roomName?: string) =>
   [
     tip.title,
     priorityTitle,
     tip.isPersonalized ? 'Personalized for you' : null,
     tip.description,
+    roomName ? `Room: ${roomName}` : null,
+    isRoomTip(tip) ? 'Estimate from your usual hours' : null,
     `Category: ${tip.category}`,
     `Saves up to ${formatEnergy(tip.potentialSavings)} per month`,
   ]
@@ -39,12 +49,18 @@ const describeTip = (tip: EnergyTip, priorityTitle: string) =>
     .join('. ');
 
 const TipsScreen = ({ navigation }: any) => {
-  const { tips, weatherData, isWeatherLoading, refreshWeatherData, settings } = useEnergy(
+  const {
+    tips, weatherData, isWeatherLoading, refreshWeatherData, settings, rooms, floors, insightScope, setInsightScope,
+  } = useEnergy(
     'tips',
     'weatherData',
     'isWeatherLoading',
     'refreshWeatherData',
     'settings',
+    'rooms',
+    'floors',
+    'insightScope',
+    'setInsightScope',
   );
   const { colors } = useTheme();
   const s = useThemedStyles(createStyles);
@@ -70,8 +86,17 @@ const TipsScreen = ({ navigation }: any) => {
     });
   }, []);
 
+  // The shared scope (Whole home keeps every tip); home-wide tips only show under Whole home
+  const scope = normalizeScope(insightScope, rooms, floors);
+  const isWholeHome = scope.kind === 'home';
+  const placeName = scopeLabel(scope, rooms, floors);
+  const scopedTips = useMemo(
+    () => (isWholeHome ? tips : tips.filter((tip) => inTipScope(tip.roomId, scope, rooms))),
+    [tips, isWholeHome, scope, rooms],
+  );
+
   const filteredTips = useMemo(() => {
-    return tips.filter((tip) => {
+    return scopedTips.filter((tip) => {
       // Category filter
       if (selectedCategory === 'Favorites') {
         if (!favorites.includes(tip.id)) return false;
@@ -90,7 +115,7 @@ const TipsScreen = ({ navigation }: any) => {
       }
       return true;
     });
-  }, [tips, selectedCategory, favorites, searchQuery]);
+  }, [scopedTips, selectedCategory, favorites, searchQuery]);
 
   const groups = useMemo(
     () =>
@@ -100,7 +125,7 @@ const TipsScreen = ({ navigation }: any) => {
       })).filter((group) => group.items.length > 0),
     [filteredTips],
   );
-  const totalSavings = useMemo(() => tips.reduce((sum, tip) => sum + tip.potentialSavings, 0), [tips]);
+  const totalSavings = useMemo(() => scopedTips.reduce((sum, tip) => sum + tip.potentialSavings, 0), [scopedTips]);
 
   const handleRefresh = useCallback(async () => {
     setIsRefreshing(true);
@@ -154,6 +179,9 @@ const TipsScreen = ({ navigation }: any) => {
 
         {tips.length > 0 ? (
           <>
+        {/* Where: the shared scope (hidden for homes without rooms) */}
+        <ScopePicker bound style={s.scopeRow} contentStyle={s.scopeContent} />
+
         {/* Search & Category Filter */}
         <View style={s.searchRow}>
           <Text style={s.searchIcon}>🔍</Text>
@@ -185,7 +213,7 @@ const TipsScreen = ({ navigation }: any) => {
         >
           {CATEGORIES.map((cat) => {
             const isSel = selectedCategory === cat;
-            const count = cat === 'All' ? tips.length : cat === 'Favorites' ? favorites.length : tips.filter(t => t.category.toLowerCase() === cat.toLowerCase()).length;
+            const count = cat === 'All' ? scopedTips.length : cat === 'Favorites' ? favorites.length : scopedTips.filter(t => t.category.toLowerCase() === cat.toLowerCase()).length;
             return (
               <AccessibleTouchable
                 key={cat}
@@ -204,12 +232,23 @@ const TipsScreen = ({ navigation }: any) => {
             <View
               style={s.summaryCard}
               accessible
-              accessibilityLabel={`${tips.length} ${tips.length === 1 ? 'tip' : 'tips'} available. Save up to ${formatEnergy(totalSavings)} per month`}
+              accessibilityLabel={`${scopedTips.length} ${scopedTips.length === 1 ? 'tip' : 'tips'} available${isWholeHome ? '' : ` for ${placeName}`}. Save up to ${formatEnergy(totalSavings)} per month`}
             >
-              <Text style={s.summaryVal}>{tips.length}</Text>
-              <Text style={s.summaryLbl}>tips available</Text>
+              <Text style={s.summaryVal}>{scopedTips.length}</Text>
+              <Text style={s.summaryLbl}>{isWholeHome ? 'tips available' : `tips for ${placeName}`}</Text>
               <Text style={s.summaryPot}>Save up to {formatEnergy(totalSavings)}/mo</Text>
+              {!isWholeHome ? <Text style={s.summaryNote}>Home-wide tips stay under Whole home.</Text> : null}
             </View>
+
+            {!isWholeHome && scopedTips.length === 0 ? (
+              <EmptyState
+                variant="inline"
+                icon="🚪"
+                title={`No tips for ${placeName} yet`}
+                body="None of today's tips is about a device here. Home-wide tips are under Whole home."
+                primaryAction={{ label: 'Show whole home', onPress: () => setInsightScope(HOME_SCOPE) }}
+              />
+            ) : null}
 
             {/* Tips */}
             {groups.map(({ priority, title, items }) => (
@@ -228,11 +267,12 @@ const TipsScreen = ({ navigation }: any) => {
                 </View>
                 {items.map((tip) => {
                   const isSpeaking = speakingId === tip.id;
+                  const room = tipRoom(tip.roomId, rooms);
                   return (
                     <View key={tip.id} style={s.tipCard}>
                       <View style={s.tipTop}>
                         {/* The title carries the whole card's text so the card reads as one item plus its button */}
-                        <Text style={s.tipTitle} accessibilityLabel={describeTip(tip, title)}>{tip.title}</Text>
+                        <Text style={s.tipTitle} accessibilityLabel={describeTip(tip, title, room?.name)}>{tip.title}</Text>
                         <View style={s.tipActions}>
                           {tip.isPersonalized && (
                             <View style={s.forYou} importantForAccessibility="no-hide-descendants" accessibilityElementsHidden>
@@ -258,6 +298,12 @@ const TipsScreen = ({ navigation }: any) => {
                       </View>
                       <View importantForAccessibility="no-hide-descendants" accessibilityElementsHidden>
                         <Text style={s.tipDesc}>{tip.description}</Text>
+                        {room || isRoomTip(tip) ? (
+                          <View style={s.tagRow}>
+                            {room ? <Pill label={room.name} icon={room.icon || 'door'} tone="info" /> : null}
+                            {isRoomTip(tip) ? <BasisPill basis="estimate" /> : null}
+                          </View>
+                        ) : null}
                         <View style={s.tipFooter}>
                           <View style={s.catTag}><Text style={s.catTxt}>{tip.category}</Text></View>
                           <Text style={s.saveTxt}>Save {formatEnergy(tip.potentialSavings)}/mo</Text>
@@ -268,6 +314,18 @@ const TipsScreen = ({ navigation }: any) => {
                 })}
               </View>
             ))}
+
+            {/* A gentle way in for homes that have not set up rooms */}
+            {rooms.length === 0 ? (
+              <AccessibleTouchable
+                label="Set up rooms"
+                hint="Opens Rooms, where you can group devices to see tips room by room"
+                style={s.roomsLink}
+                onPress={() => navigation.navigate('Track', { screen: 'Rooms', initial: false })}
+              >
+                <Text style={s.roomsLinkText}>Group devices by room to see tips room by room</Text>
+              </AccessibleTouchable>
+            ) : null}
           </>
         ) : (
           <EmptyState
@@ -296,6 +354,12 @@ const createStyles = (c: ThemeColors) => {
     headerTitle: { ...Typography.displaySmall, color: c.textOnDark },
     body: { padding: Spacing.page },
     weather: { marginBottom: 14 },
+    scopeRow: { marginBottom: Spacing.md },
+    scopeContent: { paddingHorizontal: 0 },
+    summaryNote: { ...Typography.labelSmall, color: c.textMuted, marginTop: 4 },
+    tagRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginBottom: 10 },
+    roomsLink: { alignItems: 'center', paddingVertical: Spacing.sm },
+    roomsLinkText: { ...Typography.labelSmall, color: c.primaryText },
     searchRow: {
       flexDirection: 'row',
       alignItems: 'center',

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   View, Text, StyleSheet, ScrollView, TextInput,
   Alert, ActivityIndicator,
@@ -8,6 +8,7 @@ import { useEnergy } from '../context/EnergyContext';
 import { useTheme, useThemedStyles, ThemeColors } from '../context/ThemeContext';
 import AccessibleTouchable from '../components/AccessibleTouchable';
 import FocusAwareStatusBar from '../components/FocusAwareStatusBar';
+import RoomPicker from '../components/RoomPicker';
 import { ApplianceCategory } from '../types';
 import { getDefaultAppliances, validateAppliance } from '../utils/energy';
 import { Typography, Spacing, Radius, Shadows } from '../theme';
@@ -21,8 +22,13 @@ const CATEGORIES = Object.values(ApplianceCategory);
 const PRESETS = getDefaultAppliances();
 type Preset = (typeof PRESETS)[number];
 
-const UsageInputScreen = () => {
-  const { addAppliance, appliances } = useEnergy('addAppliance', 'appliances');
+interface UsageInputScreenProps {
+  /** roomId (optional) pre-selects the room, e.g. "Add appliance here" on a room. */
+  route?: { params?: { roomId?: string } };
+}
+
+const UsageInputScreen = ({ route }: UsageInputScreenProps) => {
+  const { addAppliance, appliances, rooms } = useEnergy('addAppliance', 'appliances', 'rooms');
   const { colors, isDark } = useTheme();
   const s = useThemedStyles(createStyles);
   const [name, setName] = useState('');
@@ -32,6 +38,14 @@ const UsageInputScreen = () => {
   const [category, setCategory] = useState<ApplianceCategory>(ApplianceCategory.OTHER);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [showPresets, setShowPresets] = useState(false);
+  const [roomId, setRoomId] = useState<string | null>(route?.params?.roomId ?? null);
+
+  useEffect(() => {
+    if (route?.params?.roomId) setRoomId(route.params.roomId);
+  }, [route?.params?.roomId]);
+
+  // A room deleted meanwhile counts as no room
+  const room = roomId ? rooms.find((r) => r.id === roomId) : undefined;
 
   const keyboardAppearance = isDark ? 'dark' : 'light';
 
@@ -68,7 +82,9 @@ const UsageInputScreen = () => {
       <LinearGradient colors={colors.heroGradient} style={s.header}>
         <Text style={s.headerLabel}>ADD APPLIANCE</Text>
         <Text style={s.headerTitle} accessibilityRole="header">Track New Device</Text>
-        <Text style={s.headerSub}>Enter details to start monitoring energy usage</Text>
+        <Text style={s.headerSub}>
+          {room ? `Adding to ${room.name}` : 'Enter details to start monitoring energy usage'}
+        </Text>
       </LinearGradient>
 
       <View style={s.body}>
@@ -175,6 +191,10 @@ const UsageInputScreen = () => {
               );
             })}
           </View>
+
+          <View style={s.roomField}>
+            <RoomPicker value={room?.id ?? null} onChange={setRoomId} label="Room (optional)" />
+          </View>
         </View>
 
         {/* Submit */}
@@ -249,6 +269,7 @@ const createStyles = (c: ThemeColors) => {
     catIcon: { fontSize: 16, marginRight: 6 },
     catLabel: { ...Typography.labelSmall, color: c.textSecondary },
     catLabelActive: { color: c.primaryText },
+    roomField: { marginTop: 20 },
 
     submitBtn: {
       borderRadius: Radius.md, paddingVertical: 16, alignItems: 'center',

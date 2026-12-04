@@ -28,6 +28,9 @@ interface ScreenCase {
 }
 
 const DEMO_APPLIANCE_ID = 'appliance-demo-3';
+// Rooms and floors from generateDemoData (the demo appliance above is in the bedroom, first floor)
+const DEMO_ROOM_ID = 'room-demo-bedroom';
+const DEMO_FLOOR_ID = 'floor-demo-first';
 
 const SCREENS: ScreenCase[] = [
   { name: 'Dashboard', load: () => require('../src/screens/DashboardScreen').default },
@@ -50,6 +53,27 @@ const SCREENS: ScreenCase[] = [
     props: { route: { params: { applianceId: 'appliance-that-was-deleted' } } },
   },
   { name: 'EnergyMap', load: () => require('../src/screens/EnergyMapScreen').default },
+  { name: 'Rooms', load: () => require('../src/screens/RoomsScreen').default },
+  {
+    name: 'RoomDetail (existing room)',
+    load: () => require('../src/screens/RoomDetailScreen').default,
+    props: { route: { params: { roomId: DEMO_ROOM_ID } } },
+  },
+  {
+    name: 'RoomDetail (missing room)',
+    load: () => require('../src/screens/RoomDetailScreen').default,
+    props: { route: { params: { roomId: 'room-that-was-deleted' } } },
+  },
+  {
+    name: 'FloorDetail (existing floor)',
+    load: () => require('../src/screens/FloorDetailScreen').default,
+    props: { route: { params: { floorId: DEMO_FLOOR_ID } } },
+  },
+  {
+    name: 'FloorDetail (missing floor)',
+    load: () => require('../src/screens/FloorDetailScreen').default,
+    props: { route: { params: { floorId: 'floor-that-was-deleted' } } },
+  },
   { name: 'Recommendations', load: () => require('../src/screens/RecommendationsScreen').default },
   { name: 'Trends', load: () => require('../src/screens/TrendsScreen').default },
   { name: 'Tips', load: () => require('../src/screens/TipsScreen').default },
@@ -106,14 +130,14 @@ const makeProps = (screen: ScreenCase): ScreenProps => ({
 
 /** Store contents for the demo state; dates are relative to the faked clock. */
 const demoState = (): Partial<EnergyStore> => {
-  // Pin the random usage variation so light and dark renders get identical data
-  const random = jest.spyOn(Math, 'random').mockReturnValue(0.5);
-  const { appliances, usageRecords } = generateDemoData();
-  random.mockRestore();
+  // Deterministic for a given day, so light and dark renders get identical data
+  const { appliances, usageRecords, rooms, floors } = generateDemoData();
 
   return {
     appliances,
     usageRecords,
+    rooms,
+    floors,
     reminders: [
       {
         id: 'reminder-demo-1',
@@ -152,11 +176,6 @@ const demoState = (): Partial<EnergyStore> => {
         isAchieved: false,
         createdAt: '2026-01-01T12:00:00.000Z',
       },
-    ],
-    rooms: [
-      { id: 'room-demo-1', name: 'Living Room', appliances: ['appliance-demo-1'], position: { x: 0, y: 0 } },
-      { id: 'room-demo-2', name: 'Bedroom', appliances: [DEMO_APPLIANCE_ID], position: { x: 1, y: 0 } },
-      { id: 'room-demo-3', name: 'Garage', appliances: [], position: { x: 0, y: 1 } },
     ],
     challenges: [
       {
@@ -441,7 +460,7 @@ describe.each(SCREENS)('$name screen', (screen) => {
       },
       () => useEnergyStore.setState({ settings: { ...useEnergyStore.getState().settings, darkMode: true } }),
       () => {
-        useEnergyStore.setState({ appliances: [], usageRecords: [], reminders: [], goals: [], rooms: [] });
+        useEnergyStore.setState({ appliances: [], usageRecords: [], reminders: [], goals: [], rooms: [], floors: [] });
         useEnergyStore.getState().refreshDashboard();
       },
       () => useEnergyStore.setState({ settings: { ...useEnergyStore.getState().settings, darkMode: false } }),

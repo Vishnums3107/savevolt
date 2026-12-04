@@ -7,7 +7,7 @@
  */
 
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { Reminder } from '../../types';
+import { Reminder, Room } from '../../types';
 import NotificationService from '../NotificationService';
 import { hashString } from '../../utils/hash';
 
@@ -55,8 +55,32 @@ export const getNextOccurrence = (time: string, day: number, from: Date): Date |
   return next;
 };
 
+/**
+ * Notification body for a reminder. A room reminder names its room (unless the message already
+ * does); every other reminder shows its message exactly as saved.
+ */
+export const reminderBody = (reminder: Reminder, rooms: Room[] = []): string => {
+  const room = reminder.roomId ? rooms.find((item) => item.id === reminder.roomId) : undefined;
+  if (!room || reminder.message.toLowerCase().includes(room.name.toLowerCase())) return reminder.message;
+  return `${room.name} · ${reminder.message}`;
+};
+
+/**
+ * Changes whenever a room a reminder targets is renamed or removed, so the schedule (whose text
+ * names the room) can be rebuilt. Rooms no reminder targets do not affect it.
+ */
+export const reminderRoomSignature = (reminders: Reminder[], rooms: Room[]): string => {
+  const targeted = new Set(reminders.map((reminder) => reminder.roomId).filter(Boolean));
+  return rooms
+    .filter((room) => targeted.has(room.id))
+    .map((room) => [room.id, room.name] as const)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map((pair) => JSON.stringify(pair))
+    .join(',');
+};
+
 /** Every notification the given reminders should have, starting after `from`. */
-export const buildReminderSchedule = (reminders: Reminder[], from: Date): ScheduledReminder[] =>
+export const buildReminderSchedule = (reminders: Reminder[], from: Date, rooms: Room[] = []): ScheduledReminder[] =>
   reminders
     .filter((reminder) => reminder.isActive)
     .flatMap((reminder) =>
@@ -68,7 +92,7 @@ export const buildReminderSchedule = (reminders: Reminder[], from: Date): Schedu
               reminderId: reminder.id,
               day,
               title: `⏰ ${reminder.title}`,
-              message: reminder.message,
+              message: reminderBody(reminder, rooms),
               date,
             }]
           : [];
@@ -89,12 +113,14 @@ let syncQueue: Promise<ReminderSyncResult> = Promise.resolve({ status: 'disabled
 
 /**
  * Cancel previously scheduled reminder notifications and schedule the current set. Calls are
- * serialized so rapid edits cannot interleave cancels and schedules.
+ * serialized so rapid edits cannot interleave cancels and schedules. `rooms` lets room reminders
+ * name their room.
  */
 export const syncReminderNotifications = (
   reminders: Reminder[],
   enabled: boolean,
   now: Date = new Date(),
+  rooms: Room[] = [],
 ): Promise<ReminderSyncResult> => {
   syncQueue = syncQueue
     .catch(() => ({ status: 'disabled' as const, scheduled: 0 }))
@@ -110,7 +136,7 @@ export const syncReminderNotifications = (
       } else if (!(await NotificationService.canScheduleExactAlarms())) {
         result = { status: 'exact-alarm-denied', scheduled: 0 };
       } else {
-        for (const item of buildReminderSchedule(reminders, now)) {
+        for (const item of buildReminderSchedule(reminders, now, rooms)) {
           const scheduled = await NotificationService.scheduleNotification(
             {
               id: item.notificationId,

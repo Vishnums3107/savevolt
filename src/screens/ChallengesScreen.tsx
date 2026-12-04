@@ -1,4 +1,4 @@
-import React, { memo, useCallback, useMemo, useState } from 'react';
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   View,
   Text,
@@ -17,9 +17,12 @@ import { useTheme, useThemedStyles, ThemeColors } from '../context/ThemeContext'
 import AccessibleTouchable from '../components/AccessibleTouchable';
 import EmptyState from '../components/EmptyState';
 import FocusAwareStatusBar from '../components/FocusAwareStatusBar';
-import { Challenge } from '../types';
+import ScopePicker from '../components/ScopePicker';
+import GoalScopePill from '../components/GoalScopePill';
+import { Challenge, SpaceScope } from '../types';
 import { toast } from '../components/ui';
 import { challengeLastDay, dayKey, parseDayKey } from '../utils/analytics';
+import { HOME_SCOPE, normalizeScope, scopeLabel } from '../utils/spaces';
 
 type ChallengeType = Challenge['type'];
 
@@ -50,6 +53,9 @@ const getSpokenUnit = (challengeType: string) =>
   challengeType === 'cost' ? 'dollars' : getChallengeUnit(challengeType);
 
 const capitalize = (value: string) => value.charAt(0).toUpperCase() + value.slice(1);
+
+/** Only energy and cost challenges can cover a room or floor; streak and custom are whole-home. */
+const canBeScoped = (challengeType: ChallengeType) => challengeType === 'energy' || challengeType === 'cost';
 
 interface ChallengeTemplate {
   key: string;
@@ -98,6 +104,8 @@ const TEMPLATES: ChallengeTemplate[] = [
 interface ChallengeCardProps {
   challenge: Challenge;
   onRemove: (challenge: Challenge) => void;
+  /** Room/floor/home name for energy and cost challenges in a home with rooms (else undefined). */
+  appliesTo?: string;
 }
 
 interface ActiveChallengeCardProps extends ChallengeCardProps {
@@ -108,6 +116,7 @@ const ActiveChallengeCard = memo(function ActiveChallengeCard({
   challenge,
   onUpdate,
   onRemove,
+  appliesTo,
 }: ActiveChallengeCardProps) {
   const s = useThemedStyles(createStyles);
   const { colors } = useTheme();
@@ -127,19 +136,22 @@ const ActiveChallengeCard = memo(function ActiveChallengeCard({
     ? 'Check in once a day when you keep the habit.'
     : challenge.type === 'streak'
       ? 'Counts consecutive days you log in the Daily log.'
-      : 'Measured automatically from your daily logs vs your usual day.';
+      : challenge.scope && challenge.scope.kind !== 'home' && appliesTo
+        ? `Measured automatically from your daily logs vs ${appliesTo}'s usual day, counting only its share of each day.`
+        : 'Measured automatically from your daily logs vs your usual day.';
 
   return (
     <View style={s.challengeCard}>
       <View
         style={s.challengeHeader}
         accessible
-        accessibilityLabel={`${challenge.title}, ${challenge.type} challenge`}
+        accessibilityLabel={`${challenge.title}, ${challenge.type} challenge${appliesTo ? ` for ${appliesTo}` : ''}`}
       >
         <Text style={s.challengeIcon}>{getChallengeIcon(challenge.type)}</Text>
         <View style={s.challengeInfo}>
           <Text style={s.challengeTitle}>{challenge.title}</Text>
           <Text style={s.challengeType}>{challenge.type.toUpperCase()}</Text>
+          {appliesTo ? <GoalScopePill scope={challenge.scope} style={s.scopePill} /> : null}
         </View>
       </View>
 
@@ -199,7 +211,11 @@ const ActiveChallengeCard = memo(function ActiveChallengeCard({
         ) : (
           <AccessibleTouchable
             label={`${actionLabel}: ${challenge.title}`}
-            hint={isCustom ? 'Records today for this habit' : 'Opens the daily log, which updates this challenge'}
+            hint={isCustom
+              ? 'Records today for this habit'
+              : challenge.scope?.kind === 'room'
+                ? 'Opens the daily log for this room, which updates this challenge'
+                : 'Opens the daily log, which updates this challenge'}
             onPress={() => onUpdate(challenge)}
             disabled={checkedInToday}
             accessibilityState={{ disabled: checkedInToday }}
@@ -223,6 +239,7 @@ const ActiveChallengeCard = memo(function ActiveChallengeCard({
 const CompletedChallengeCard = memo(function CompletedChallengeCard({
   challenge,
   onRemove,
+  appliesTo,
 }: ChallengeCardProps) {
   const s = useThemedStyles(createStyles);
   const completedOn = format(new Date(challenge.completedAt ?? challenge.endDate), 'MMM dd, yyyy');
@@ -238,12 +255,13 @@ const CompletedChallengeCard = memo(function CompletedChallengeCard({
       <View
         style={s.challengeHeader}
         accessible
-        accessibilityLabel={`${challenge.title}, completed ${completedOn}`}
+        accessibilityLabel={`${challenge.title}${appliesTo ? ` for ${appliesTo}` : ''}, completed ${completedOn}`}
       >
         <Text style={s.challengeIcon}>{getChallengeIcon(challenge.type)}</Text>
         <View style={s.challengeInfo}>
           <Text style={s.challengeTitle}>{challenge.title}</Text>
           <Text style={s.completedDate}>Completed {completedOn}</Text>
+          {appliesTo ? <GoalScopePill scope={challenge.scope} style={s.scopePill} /> : null}
         </View>
       </View>
       {challenge.reward ? (
@@ -267,14 +285,23 @@ const CompletedChallengeCard = memo(function CompletedChallengeCard({
   );
 });
 
-const ChallengesScreen = () => {
-  const { challenges, addChallenge, checkInChallenge, deleteChallenge } = useEnergy(
+interface ChallengesScreenProps {
+  route?: { params?: { scope?: SpaceScope; create?: boolean } };
+}
+
+const ChallengesScreen = ({ route }: ChallengesScreenProps) => {
+  const { challenges, addChallenge, checkInChallenge, deleteChallenge, rooms, floors } = useEnergy(
     'challenges',
     'addChallenge',
     'checkInChallenge',
     'deleteChallenge',
+    'rooms',
+    'floors',
   );
-  const navigation = useNavigation<{ navigate: (screen: string, params?: object) => void }>();
+  const navigation = useNavigation<{
+    navigate: (screen: string, params?: object) => void;
+    setParams?: (params: object) => void;
+  }>();
   const { colors, isDark } = useTheme();
   const s = useThemedStyles(createStyles);
   const [showModal, setShowModal] = useState(false);
@@ -283,6 +310,8 @@ const ChallengesScreen = () => {
   const [type, setType] = useState<ChallengeType>('energy');
   const [target, setTarget] = useState('');
   const [duration, setDuration] = useState('7');
+  const [scope, setScope] = useState<SpaceScope>(HOME_SCOPE);
+  const hasSpaces = rooms.length > 0 || floors.length > 0;
 
   const resetForm = useCallback(() => {
     setTitle('');
@@ -290,9 +319,24 @@ const ChallengesScreen = () => {
     setType('energy');
     setTarget('');
     setDuration('7');
+    setScope(HOME_SCOPE);
   }, []);
 
   const openModal = useCallback(() => setShowModal(true), []);
+
+  // A room or floor screen can open the form for that space (scope + create: true). Each params
+  // object is handled once.
+  const handledParams = useRef<object | null>(null);
+  useEffect(() => {
+    const params = route?.params;
+    if (!params || params === handledParams.current || (!params.scope && !params.create)) return;
+    handledParams.current = params;
+    setScope(normalizeScope(params.scope, rooms, floors));
+    if (params.create) {
+      setShowModal(true);
+      navigation.setParams?.({ create: undefined });
+    }
+  }, [route?.params, rooms, floors, navigation]);
 
   const closeModal = useCallback(() => {
     setShowModal(false);
@@ -309,12 +353,14 @@ const ChallengesScreen = () => {
     }
 
     const now = new Date();
+    const challengeScope = canBeScoped(type) ? normalizeScope(scope, rooms, floors) : HOME_SCOPE;
 
     try {
       await addChallenge({
         title: title.trim(),
         description: description.trim(),
         type,
+        ...(challengeScope.kind !== 'home' ? { scope: challengeScope } : {}),
         target: targetValue,
         duration: durationDays,
         startDate: now.toISOString(),
@@ -337,14 +383,17 @@ const ChallengesScreen = () => {
   const handleChallengeAction = useCallback(
     (challenge: Challenge) => {
       if (challenge.type !== 'custom') {
-        navigation.navigate('Track', { screen: 'DailyLog', initial: false });
+        // A room challenge opens the log for that room
+        const scoped = challenge.scope;
+        const roomId = scoped?.kind === 'room' && rooms.some((room) => room.id === scoped.roomId) ? scoped.roomId : undefined;
+        navigation.navigate('Track', { screen: 'DailyLog', initial: false, ...(roomId ? { params: { roomId } } : {}) });
         return;
       }
       checkInChallenge(challenge.id)
         .then(() => toast.reward(`Checked in: ${challenge.title}. +5 pts`))
         .catch((error: unknown) => toast.error(error instanceof Error ? error.message : 'Could not check in.'));
     },
-    [checkInChallenge, navigation],
+    [checkInChallenge, navigation, rooms],
   );
 
   const confirmRemove = useCallback(
@@ -374,6 +423,16 @@ const ChallengesScreen = () => {
     return { activeChallenges: active, completedChallenges: completed };
   }, [challenges]);
 
+  // Scope names for the cards; none in a home without rooms, so those cards look as they always did
+  const appliesTo = useMemo(() => {
+    const names = new Map<string, string>();
+    if (!hasSpaces) return names;
+    for (const challenge of challenges) {
+      if (canBeScoped(challenge.type)) names.set(challenge.id, scopeLabel(challenge.scope, rooms, floors));
+    }
+    return names;
+  }, [challenges, rooms, floors, hasSpaces]);
+
   const ctaGradient = useMemo(() => [colors.primary, colors.primaryDark], [colors]);
   const keyboardAppearance = isDark ? 'dark' : 'light';
   const targetUnit = getChallengeUnit(type);
@@ -398,6 +457,7 @@ const ChallengesScreen = () => {
               <ActiveChallengeCard
                 key={challenge.id}
                 challenge={challenge}
+                appliesTo={appliesTo.get(challenge.id)}
                 onUpdate={handleChallengeAction}
                 onRemove={confirmRemove}
               />
@@ -413,6 +473,7 @@ const ChallengesScreen = () => {
               <CompletedChallengeCard
                 key={challenge.id}
                 challenge={challenge}
+                appliesTo={appliesTo.get(challenge.id)}
                 onRemove={confirmRemove}
               />
             ))}
@@ -547,6 +608,20 @@ const ChallengesScreen = () => {
                   );
                 })}
               </View>
+
+              {hasSpaces && canBeScoped(type) ? (
+                <>
+                  <Text style={s.label} accessible={false} importantForAccessibility="no">
+                    Applies to
+                  </Text>
+                  <ScopePicker value={scope} onChange={setScope} contentStyle={s.formScopeRow} />
+                  {scope.kind !== 'home' ? (
+                    <Text style={s.formHint}>
+                      Counts only {scopeLabel(scope, rooms, floors)}'s share of each day you log.
+                    </Text>
+                  ) : null}
+                </>
+              ) : null}
 
               <Text style={s.label} accessible={false} importantForAccessibility="no">
                 Target ({targetUnit})*
@@ -835,6 +910,18 @@ const createStyles = (c: ThemeColors) => {
     },
     emptyState: {
       marginTop: Spacing.xl,
+    },
+    scopePill: {
+      alignSelf: 'flex-start',
+      marginTop: Spacing.xs,
+    },
+    formScopeRow: {
+      paddingHorizontal: 0,
+    },
+    formHint: {
+      ...Typography.bodySmall,
+      color: c.textSecondary,
+      marginTop: Spacing.sm,
     },
     templatesSection: {
       padding: Spacing.page,

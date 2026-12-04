@@ -5,10 +5,12 @@ import {
 import LinearGradient from 'react-native-linear-gradient';
 import Icon from 'react-native-vector-icons/MaterialCommunityIcons';
 import { useEnergy } from '../context/EnergyContext';
-import { useEnergyStore } from '../store/energyStore';
+import { EnergyStore, useEnergyStore } from '../store/energyStore';
 import { ThemeColors, useTheme, useThemedStyles } from '../context/ThemeContext';
 import AccessibleTouchable from '../components/AccessibleTouchable';
 import FocusAwareStatusBar from '../components/FocusAwareStatusBar';
+import { ListRow } from '../components/ui';
+import { DEVICE_SETTING_KEYS, HouseholdData } from '../types';
 import { validateGeminiKey, getActiveGeminiModel } from '../services/GeminiService';
 import { Typography, Spacing, Radius, Shadows } from '../theme';
 
@@ -30,8 +32,26 @@ const TOGGLES = [
 const GEMINI_GRADIENT = ['#7c3aed', '#6d28d9'];
 const GEMINI_BUSY_GRADIENT = ['#4a4a4a', '#3a3a3a'];
 
-const SettingsScreen = () => {
-  const { settings, updateSettings } = useEnergy('settings', 'updateSettings');
+/**
+ * The current home as a backup Account sync can restore: the same envelope and data as its JSON
+ * export (appliances, history, rooms and floors, goals, rates…). Device-only settings such as the
+ * Gemini key, theme and notification switch never leave this phone.
+ */
+export const buildSettingsBackup = (state: Pick<EnergyStore, 'exportHouseholdData' | 'households' | 'activeHouseholdId'>) => {
+  const data = state.exportHouseholdData();
+  const settings: Record<string, unknown> = { ...data.settings };
+  DEVICE_SETTING_KEYS.forEach((key) => { delete settings[key]; });
+  return {
+    format: 'savevolt_home_backup',
+    version: '1.0.0',
+    exportedAt: new Date().toISOString(),
+    homeName: state.households.find((home) => home.id === state.activeHouseholdId)?.name ?? 'My Home',
+    data: { ...data, settings: settings as HouseholdData['settings'] },
+  };
+};
+
+const SettingsScreen = ({ navigation }: any) => {
+  const { settings, updateSettings, rooms, floors } = useEnergy('settings', 'updateSettings', 'rooms', 'floors');
   const { colors, isDark } = useTheme();
   const s = useThemedStyles(createStyles);
   const [rate, setRate] = useState(settings.electricityRate.toString());
@@ -144,20 +164,7 @@ const SettingsScreen = () => {
 
   const handleExportData = async () => {
     try {
-      const state = useEnergyStore.getState();
-      const exportPayload = {
-        app: 'SaveVolt',
-        version: '1.0.0',
-        exportedAt: new Date().toISOString(),
-        settings: state.settings,
-        appliances: state.appliances,
-        goals: state.goals,
-        reminders: state.reminders,
-        bills: state.bills,
-        badges: state.badges,
-        rooms: state.rooms,
-      };
-      const jsonStr = JSON.stringify(exportPayload, null, 2);
+      const jsonStr = JSON.stringify(buildSettingsBackup(useEnergyStore.getState()), null, 2);
       await Share.share({
         title: 'SaveVolt Complete Backup Export',
         message: jsonStr,
@@ -168,6 +175,9 @@ const SettingsScreen = () => {
   };
 
   const hasKey = geminiKey.trim().length > 0;
+  const layoutSummary = rooms.length === 0 && floors.length === 0
+    ? 'Optional: name your rooms to see where your energy goes'
+    : `${rooms.length} ${rooms.length === 1 ? 'room' : 'rooms'} · ${floors.length} ${floors.length === 1 ? 'floor' : 'floors'}`;
 
   return (
     <ScrollView style={s.screen} showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
@@ -235,6 +245,19 @@ const SettingsScreen = () => {
             <Icon name="refresh" size={14} color={colors.textSecondary} />
             <Text style={s.resetDefaultsText}>Reset to Standard Defaults ($0.15/kWh)</Text>
           </TouchableOpacity>
+        </View>
+
+        {/* Home layout */}
+        <Text style={s.secTitle} accessibilityRole="header">Home layout</Text>
+        <View style={[s.card, s.listCard]}>
+          <ListRow
+            icon="floor-plan"
+            title="Rooms & floors"
+            subtitle={layoutSummary}
+            hint="Opens Rooms & floors in Track"
+            onPress={() => navigation?.navigate('Track', { screen: 'Rooms' })}
+            last
+          />
         </View>
 
         {/* Location */}
@@ -413,7 +436,7 @@ const SettingsScreen = () => {
         <View style={s.card}>
           <Text style={s.label}>Full Snapshot Backup (JSON)</Text>
           <Text style={s.hint}>
-            Export your appliances, usage logs, active goals, and configuration to an offline JSON snapshot.
+            Export this home’s appliances, rooms and floors, usage logs, goals, and energy rates to an offline JSON snapshot. Restore it from Account sync. API keys and device preferences stay on this phone.
           </Text>
           <AccessibleTouchable
             label="Export full JSON backup"
@@ -446,6 +469,7 @@ const createStyles = (c: ThemeColors) => StyleSheet.create({
   body: { padding: Spacing.page },
   secTitle: { ...Typography.label, color: c.textSecondary, marginTop: 20, marginBottom: 10, letterSpacing: 0.5 },
   card: { backgroundColor: c.card, borderRadius: Radius.card, padding: Spacing.lg, ...Shadows.sm },
+  listCard: { paddingVertical: Spacing.xs },
   aboutSection: { alignItems: 'center', marginTop: 24, marginBottom: 40 },
   label: { ...Typography.label, color: c.textSecondary, marginBottom: 6 },
   input: {

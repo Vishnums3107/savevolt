@@ -1,4 +1,4 @@
-import { Appliance, EnergyTip, UsageRecord, UserGoal, Reminder, UtilityBill } from '../../types';
+import { Appliance, EnergyTip, Floor, Room, UsageRecord, UserGoal, Reminder, UtilityBill } from '../../types';
 
 export interface AssistantSmartPlug {
   id: string;
@@ -20,10 +20,25 @@ export interface LocalAssistantOptions {
   reminders?: Reminder[];
   bills?: UtilityBill[];
   smartPlugs?: AssistantSmartPlug[];
+  rooms?: Room[];
+  floors?: Floor[];
+  /** yyyy-MM-dd of "today" for period questions (defaults to the device date). */
+  today?: string;
 }
 
 export interface AssistantAction {
-  type: 'toggle_appliance' | 'update_hours' | 'create_goal' | 'create_reminder' | 'navigate';
+  type:
+    | 'toggle_appliance'
+    | 'update_hours'
+    | 'create_goal'
+    | 'create_reminder'
+    | 'navigate'
+    /** Switch several devices of a room/floor/home: payload { roomId?, floorId?, applianceIds, isActive, description } */
+    | 'toggle_room'
+    /** Move an appliance: payload { applianceId, roomId (null = no room), applianceName, roomName } */
+    | 'assign_room'
+    /** payload { name, floorId?, floorName? } */
+    | 'create_room';
   label: string;
   description: string;
   payload: Record<string, any>;
@@ -34,6 +49,11 @@ export interface LocalAssistantResult {
   response: string;
   suggestions: string[];
   action?: AssistantAction;
+  /**
+   * A deterministic answer (an explicit control command, or room data from the user's records):
+   * use it even when Gemini is configured, so the action and the exact numbers are not lost.
+   */
+  deterministic?: boolean;
 }
 
 /**
@@ -69,15 +89,11 @@ export const generateChatbotResponse = (
   const currency = opts.currency || '$';
   const co2Factor = typeof opts.co2Factor === 'number' && opts.co2Factor > 0 ? opts.co2Factor : 0.85;
   const bills = opts.bills || [];
-  const goals = opts.goals || [];
-  const reminders = opts.reminders || [];
-  const smartPlugs = opts.smartPlugs || [];
 
   const lower = clean(query);
 
   // 1. Calculate Core Household Baseline Metrics
   const activeApps = appliances.filter((a) => a.isActive !== false);
-  const totalWatts = appliances.reduce((sum, a) => sum + a.powerRating * (a.quantity || 1), 0);
   const activeWatts = activeApps.reduce((sum, a) => sum + a.powerRating * (a.quantity || 1), 0);
   const dailyKwh = appliances.reduce((sum, a) => sum + (a.powerRating * a.hoursPerDay * (a.quantity || 1)) / 1000, 0);
   const monthlyKwh = dailyKwh * 30;

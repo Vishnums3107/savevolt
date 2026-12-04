@@ -4,8 +4,10 @@
  */
 
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { Appliance, UsageRecord } from '../types';
+import { Appliance, Room, UsageRecord } from '../types';
 import { useEnergyStore } from '../store/energyStore';
+import { applianceDailyKwh } from '../utils/analytics';
+import { applianceLabel, roomOf } from '../utils/spaces';
 
 export interface AIRecommendation {
   id: string;
@@ -19,6 +21,10 @@ export interface AIRecommendation {
   actionable: boolean;
   action?: string;
   targetApplianceId?: string;
+  /** Room of the target appliance when it has one (for the room filter and pill). */
+  targetRoomId?: string;
+  /** Room name when the recommendation was made; screens prefer the current name by id. */
+  targetRoomName?: string;
   actionType?: 'reduce_hours' | 'pause_appliance' | 'create_goal' | 'create_reminder' | 'custom';
   actionPayload?: { hours?: number; goalKwh?: number; reminderTime?: string };
   createdAt: Date;
@@ -64,6 +70,7 @@ class AIRecommendationEngine {
   private patterns: UsagePattern[] = [];
   private electricityRate = 0.12;
   private currency = '$';
+  private rooms: Room[] = [];
 
   private constructor() {}
 
@@ -82,9 +89,11 @@ class AIRecommendationEngine {
     usageRecords: UsageRecord[],
     electricityRate: number = 0.12,
     currency: string = '$',
+    rooms: Room[] = [],
   ): Promise<void> {
     try {
       this.usageHistory = usageRecords;
+      this.rooms = rooms;
             try {
         const storedHistory = await AsyncStorage.getItem('@savevolt_ai_applied_history');
         if (storedHistory) {
@@ -183,41 +192,56 @@ class AIRecommendationEngine {
   private async generateRecommendations(appliances: Appliance[]): Promise<void> {
     this.recommendations = [];
 
-    // Analyze each appliance
+    // Analyze each appliance. Paused appliances use nothing, so they get no advice; monthly use
+    // counts every unit (quantity), like the rest of the app.
     for (const appliance of appliances) {
+      if (!appliance.isActive) continue;
+      const monthly = applianceDailyKwh(appliance) * 30;
+      // Room-aware name ("Bedroom · AC"); the bare name when the appliance has no room
+      const name = applianceLabel(appliance, this.rooms);
+      const room = roomOf(appliance, this.rooms);
+      const target = room ? { targetRoomId: room.id, targetRoomName: room.name } : {};
+
       // High consumption recommendations
-      if (appliance.powerRating * appliance.hoursPerDay * 30 / 1000 > 100) {
-        this.recommendations.push({
-          id: `rec-${Date.now()}-${appliance.id}`,
-          title: `High Energy Consumer: ${appliance.name}`,
-          description: `Your ${appliance.name} consumes ${((appliance.powerRating * appliance.hoursPerDay * 30) / 1000).toFixed(1)} kWh/month. Consider reducing usage by 2 hours/day to save up to ${this.formatCost((appliance.powerRating * 2 * 30 / 1000) * this.electricityRate)}/month.`,
-          category: 'savings',
-          priority: 'high',
-          potentialSavings: (appliance.powerRating * 2 * 30) / 1000,
-          potentialCostSavings: ((appliance.powerRating * 2 * 30) / 1000) * this.electricityRate,
-          confidence: 0.9,
-          actionable: true,
-          action: `Reduce ${appliance.name} usage by 2 hours per day`,
-          targetApplianceId: appliance.id,
-          actionType: 'reduce_hours',
-          actionPayload: { hours: 2 },
-          createdAt: new Date(),
-        });
+      if (monthly > 100) {
+        // Applying never takes a device below half an hour a day, so never promise more than that
+        const cut = Math.min(2, Math.max(appliance.hoursPerDay - 0.5, 0));
+        const saved = applianceDailyKwh(appliance, cut) * 30;
+        if (cut > 0) {
+          this.recommendations.push({
+            id: `rec-${Date.now()}-${appliance.id}`,
+            title: `High Energy Consumer: ${name}`,
+            description: `Your ${name} consumes ${monthly.toFixed(1)} kWh/month. Consider reducing usage by ${cut} hour${cut === 1 ? '' : 's'}/day to save up to ${this.formatCost(saved * this.electricityRate)}/month.`,
+            category: 'savings',
+            priority: 'high',
+            potentialSavings: saved,
+            potentialCostSavings: saved * this.electricityRate,
+            confidence: 0.9,
+            actionable: true,
+            action: `Reduce ${name} usage by ${cut} hour${cut === 1 ? '' : 's'} per day`,
+            targetApplianceId: appliance.id,
+            ...target,
+            actionType: 'reduce_hours',
+            actionPayload: { hours: cut },
+            createdAt: new Date(),
+          });
+        }
       }
 
       // Efficiency upgrade recommendations
       if (appliance.category === 'Cooling' && appliance.powerRating > 1500) {
         this.recommendations.push({
           id: `rec-upgrade-${Date.now()}-${appliance.id}`,
-          title: `Upgrade to Energy-Efficient ${appliance.name}`,
-          description: `Upgrading to an energy-efficient model could reduce consumption by 30-40%, saving approximately ${this.formatCost(((appliance.powerRating * appliance.hoursPerDay * 30) / 1000) * 0.35 * this.electricityRate)}/month.`,
+          title: `Upgrade to Energy-Efficient ${name}`,
+          description: `Upgrading to an energy-efficient model could reduce consumption by 30-40%, saving approximately ${this.formatCost(monthly * 0.35 * this.electricityRate)}/month.`,
           category: 'upgrade',
           priority: 'medium',
-          potentialSavings: ((appliance.powerRating * appliance.hoursPerDay * 30) / 1000) * 0.35,
-          potentialCostSavings: ((appliance.powerRating * appliance.hoursPerDay * 30) / 1000) * 0.35 * this.electricityRate,
+          potentialSavings: monthly * 0.35,
+          potentialCostSavings: monthly * 0.35 * this.electricityRate,
           confidence: 0.75,
           actionable: true,
           action: `Research Energy Star certified ${appliance.category} appliances`,
+          ...target,
           createdAt: new Date(),
         });
       }
@@ -226,16 +250,17 @@ class AIRecommendationEngine {
       if (appliance.hoursPerDay > 8) {
         this.recommendations.push({
           id: `rec-schedule-${Date.now()}-${appliance.id}`,
-          title: `Optimize ${appliance.name} Schedule`,
-          description: `Your ${appliance.name} runs ${appliance.hoursPerDay} hours/day. Running during off-peak hours (10 PM - 6 AM) could save on electricity costs with time-of-use rates.`,
+          title: `Optimize ${name} Schedule`,
+          description: `Your ${name} runs ${appliance.hoursPerDay} hours/day. Running during off-peak hours (10 PM - 6 AM) could save on electricity costs with time-of-use rates.`,
           category: 'schedule',
           priority: 'medium',
           potentialSavings: 0,
-          potentialCostSavings: ((appliance.powerRating * appliance.hoursPerDay * 30) / 1000) * 0.03 * this.electricityRate,
+          potentialCostSavings: monthly * 0.03 * this.electricityRate,
           confidence: 0.65,
           actionable: true,
-          action: `Shift ${appliance.name} usage to off-peak hours`,
+          action: `Shift ${name} usage to off-peak hours`,
           targetApplianceId: appliance.id,
+          ...target,
           actionType: 'create_reminder',
           actionPayload: { reminderTime: '22:00' },
           createdAt: new Date(),
@@ -580,8 +605,9 @@ class AIRecommendationEngine {
     usageRecords: UsageRecord[],
     electricityRate: number = 0.12,
     currency: string = '$',
+    rooms: Room[] = [],
   ): Promise<void> {
-    await this.initialize(appliances, usageRecords, electricityRate, currency);
+    await this.initialize(appliances, usageRecords, electricityRate, currency, rooms);
   }
 
   private formatCost(value: number): string {

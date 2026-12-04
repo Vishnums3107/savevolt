@@ -543,7 +543,7 @@ const ChatScreen = ({ navigation }: ChatScreenProps) => {
       addBotMessage(response, suggestions, source, action);
     }, REPLY_DELAY_MS);
     replyTimers.current.add(timer);
-  }, [addBotMessage, addUserMessage, appliances, geminiApiKey, goals, messages, navigation, settings.co2Factor, settings.currency, settings.electricityRate, settings.weatherLocation, tips, usageRecords, weatherData]);
+  }, [addBotMessage, addUserMessage, appliances, bills, geminiApiKey, goals, messages, navigation, reminders, settings.co2Factor, settings.currency, settings.electricityRate, settings.weatherLocation, tips, usageRecords, weatherData]);
 
   const handleVoiceResult = useCallback((spoken: string) => {
     const command = matchVoiceCommand(spoken);

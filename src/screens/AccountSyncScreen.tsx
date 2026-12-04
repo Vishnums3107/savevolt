@@ -127,7 +127,7 @@ export default function AccountSyncScreen() {
 
   return <ManagementPage title="Account sync" subtitle="Back up homes and bring them to your other devices.">
     <ManagementCard>
-      <Text style={s.text}>Backups include devices, logs, rooms, goals, reminders, and energy rates. API keys and device preferences stay on this device.</Text>
+      <Text style={s.text}>Backups include devices, logs, rooms and floors, goals, reminders, and energy rates. API keys and device preferences stay on this device.</Text>
       {!available ? <Text style={s.notice}>Cloud sync is unavailable in this build. You can continue managing all your homes offline.</Text> : !account ? <>
         <ManagementInput label="Email address" value={email} onChangeText={setEmail} keyboardType="email-address" autoCapitalize="none" autoCorrect={false} autoComplete="email" />
         <ManagementInput label="Password" value={password} onChangeText={setPassword} secureTextEntry autoCapitalize="none" autoCorrect={false} autoComplete="current-password" />

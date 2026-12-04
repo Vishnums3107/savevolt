@@ -11,7 +11,14 @@ import LinearGradient from 'react-native-linear-gradient';
 import { PieChart, BarChart } from 'react-native-chart-kit';
 import { useEnergy } from '../context/EnergyContext';
 import { useTheme, useThemedStyles, ThemeColors } from '../context/ThemeContext';
-import { formatEnergy, formatCost, formatCO2 } from '../utils/energy';
+import { formatEnergy, formatCost, formatCO2, co2ToTrees } from '../utils/energy';
+import { dayKey } from '../utils/analytics';
+import {
+  appliancesInScope, isHomeScope, normalizeScope, roomProfile, scopeLabel, sortRooms, spaceBreakdown, UNASSIGNED,
+} from '../utils/spaces';
+import {
+  breakdownShareRows, lastDays, profileShareRows, roomDisplayNames, scopeSummary, ShareRow,
+} from '../utils/spaceInsights';
 import { speakDashboardSummary } from '../utils/voice';
 import { Typography, Spacing, Radius, Shadows } from '../theme';
 import WeatherWidget from '../components/WeatherWidget';
@@ -19,10 +26,19 @@ import AccessibleTouchable from '../components/AccessibleTouchable';
 import EmptyState from '../components/EmptyState';
 import FocusAwareStatusBar from '../components/FocusAwareStatusBar';
 import { SkeletonCard } from '../components/Skeleton';
+import ScopePicker from '../components/ScopePicker';
+import BasisPill, { basisOf } from '../components/BasisPill';
+import { Button, Card, DonutChart } from '../components/ui';
+import { Appliance } from '../types';
 
 const W = Dimensions.get('window').width;
 const CHART_WIDTH = W - Spacing.page * 2 - Spacing.lg * 2;
 const REDUCTION_OPTIONS = [5, 10, 15, 20, 30];
+/** Days the scoped hero and the "By room" card cover. */
+const WINDOW_DAYS = 30;
+
+/** '12%', or '<1%' for a sliver that would otherwise read as nothing. */
+const sharePercent = (share: number) => (share > 0 && share < 0.01 ? '<1%' : `${Math.round(share * 100)}%`);
 
 /** '#RRGGBB' → rgba(); chart-kit takes its colors as opacity functions. */
 const withOpacity = (hex: string, opacity: number) => {
@@ -35,8 +51,10 @@ const withOpacity = (hex: string, opacity: number) => {
 const DashboardScreen = ({ navigation }: any) => {
   const {
     dashboardData, settings, loadDemoData, weatherData, isWeatherLoading, refreshWeatherData, appliances, households, activeHouseholdId, toggleAppliance, goals,
+    rooms, floors, usageRecords, insightScope,
   } = useEnergy(
     'dashboardData', 'settings', 'loadDemoData', 'weatherData', 'isWeatherLoading', 'refreshWeatherData', 'appliances', 'households', 'activeHouseholdId', 'toggleAppliance', 'goals',
+    'rooms', 'floors', 'usageRecords', 'insightScope',
   );
   const { colors } = useTheme();
   const s = useThemedStyles(createStyles);
@@ -47,17 +65,87 @@ const DashboardScreen = ({ navigation }: any) => {
   const chartPalette = colors.chart;
   const categories = useMemo(() => dashboardData?.consumptionByCategory ?? [], [dashboardData]);
   const consumers = useMemo(() => dashboardData?.topConsumers ?? [], [dashboardData]);
-  const activeDeviceCount = useMemo(() => appliances.filter((item) => item.isActive).length, [appliances]);
+
+  // The room or floor picked in the scope row (shared with Trends, Reports, Progress, Tips, Impact)
+  const scope = useMemo(() => normalizeScope(insightScope, rooms, floors), [insightScope, rooms, floors]);
+  const scoped = !isHomeScope(scope);
+  const scopeName = scopeLabel(scope, rooms, floors);
+  const todayKey = dayKey(new Date());
+  const spaceContext = useMemo(() => ({ appliances, rooms, floors, settings }), [appliances, rooms, floors, settings]);
+  const scopeAppliances = useMemo(() => appliancesInScope(scope, appliances, rooms), [scope, appliances, rooms]);
+  const roomNames = useMemo(() => roomDisplayNames(rooms, floors), [rooms, floors]);
+
+  // Scoped hero numbers: the scope's records over the last 30 days (or a typical month when none)
+  const scopeNumbers = useMemo(() => {
+    if (!scoped) return null;
+    const { from, to } = lastDays(WINDOW_DAYS, todayKey);
+    return scopeSummary(usageRecords, scope, spaceContext, from, to);
+  }, [scoped, todayKey, usageRecords, scope, spaceContext]);
+
+  // "By room": recorded days split by room, or the usual-hours profile before anything is recorded
+  const byRoom = useMemo(() => {
+    if (rooms.length === 0) return null;
+    const { from, to } = lastDays(WINDOW_DAYS, todayKey);
+    const breakdown = spaceBreakdown(usageRecords, { from, to, ...spaceContext });
+    if (breakdown.home.days > 0) {
+      return { fromProfile: false, total: breakdown.home.kWh, rows: breakdownShareRows(breakdown, roomNames) };
+    }
+    const profile = roomProfile(appliances, rooms, floors, settings);
+    return { fromProfile: true, total: profile.home.monthlyKwh, rows: profileShareRows(profile, roomNames) };
+  }, [rooms, floors, todayKey, usageRecords, spaceContext, roomNames, appliances, settings]);
+
+  const roomColor = useCallback((row: ShareRow, index: number) => {
+    if (row.kind === 'room') return chartPalette[index % chartPalette.length];
+    if (row.kind === 'unexplained') return colors.warning;
+    if (row.kind === 'removed') return colors.border;
+    return colors.textMuted;
+  }, [chartPalette, colors]);
+
+  const roomSegments = useMemo(() => {
+    if (!byRoom) return [];
+    // DonutChart keys slices by label, so keep labels unique even for odd legacy names
+    const seen = new Set<string>();
+    return byRoom.rows.map((row, index) => {
+      let label = row.name;
+      for (let n = 2; seen.has(label); n += 1) label = `${row.name} (${n})`;
+      seen.add(label);
+      return { label, value: Math.max(row.kWh, 0), color: roomColor(row, index) };
+    }).filter((segment) => segment.value > 0);
+  }, [byRoom, roomColor]);
+
+  const roomSummary = useMemo(() => {
+    if (!byRoom) return '';
+    const parts = byRoom.rows.map((row) => `${row.name} ${formatEnergy(row.kWh)}, ${sharePercent(row.share)}`);
+    return `Donut chart of energy by room${byRoom.fromProfile ? ' for a typical month' : ' over the last 30 days'}. ${parts.join('; ')}.`;
+  }, [byRoom]);
+
+  // Switches grouped by room (lowest floor first, then Unassigned); one plain row without rooms
+  const deviceGroups = useMemo((): { key: string; title: string | null; items: Appliance[] }[] => {
+    if (rooms.length === 0 || scoped) return [{ key: 'all', title: null, items: scopeAppliances }];
+    const known = new Set(rooms.map((room) => room.id));
+    const groups = sortRooms(rooms, floors)
+      .map((room) => ({
+        key: `room-${room.id}`,
+        title: roomNames.get(room.id) ?? room.name,
+        items: appliances.filter((item) => item.roomId === room.id),
+      }))
+      .filter((group) => group.items.length > 0);
+    const loose = appliances.filter((item) => !item.roomId || !known.has(item.roomId));
+    if (loose.length > 0) groups.push({ key: UNASSIGNED, title: 'Unassigned', items: loose });
+    return groups;
+  }, [rooms, floors, scoped, scopeAppliances, roomNames, appliances]);
+
+  const activeDeviceCount = useMemo(() => scopeAppliances.filter((item) => item.isActive).length, [scopeAppliances]);
 
   const primaryGoal = useMemo(() => {
     return goals?.find((g) => !g.isAchieved && (g as any).isActive !== false) || null;
   }, [goals]);
 
   const currentActiveWatts = useMemo(() => {
-    return appliances
+    return scopeAppliances
       .filter((item) => item.isActive)
       .reduce((sum, item) => sum + (item.powerRating * (item.quantity || 1)), 0);
-  }, [appliances]);
+  }, [scopeAppliances]);
 
   const currentCostPerHour = useMemo(() => {
     return (currentActiveWatts / 1000) * (settings.electricityRate || 0.15);
@@ -124,6 +212,14 @@ const DashboardScreen = ({ navigation }: any) => {
     navigation.navigate('Track', { screen: 'EditAppliance', params: { applianceId }, initial: false });
   }, [navigation]);
 
+  const openRooms = useCallback(() => {
+    navigation.navigate('Track', { screen: 'Rooms', initial: false });
+  }, [navigation]);
+
+  const openRoom = useCallback((roomId: string) => {
+    navigation.navigate('Track', { screen: 'RoomDetail', params: { roomId }, initial: false });
+  }, [navigation]);
+
   if (!dashboardData) {
     return (
       <>
@@ -151,12 +247,58 @@ const DashboardScreen = ({ navigation }: any) => {
     totalEnergyConsumed, totalCost, totalCO2Saved,
     treesEquivalent, topConsumers, consumptionByCategory,
   } = dashboardData;
-  const energyText = formatEnergy(totalEnergyConsumed);
-  const costText = formatCost(totalCost, settings.currency);
-  const co2Text = formatCO2(totalCO2Saved);
-  const treesText = treesEquivalent.toFixed(1);
+  // With a room or floor picked, the hero and the stats follow it; the charts below stay whole-home
+  const heroEnergy = scopeNumbers ? scopeNumbers.kWh : totalEnergyConsumed;
+  const heroCost = scopeNumbers ? scopeNumbers.cost : totalCost;
+  const heroCo2 = scopeNumbers ? scopeNumbers.co2 : totalCO2Saved;
+  const heroTrees = scopeNumbers ? co2ToTrees(scopeNumbers.co2) : treesEquivalent;
+  const energyText = formatEnergy(heroEnergy);
+  const costText = formatCost(heroCost, settings.currency);
+  const co2Text = formatCO2(heroCo2);
+  const treesText = heroTrees.toFixed(1);
+  const heroTitle = !scopeNumbers
+    ? 'Monthly overview'
+    : `${scopeName} · ${scopeNumbers.fromProfile ? 'typical month' : 'last 30 days'}`;
+  const heroCostLine = !scopeNumbers
+    ? `${costText} estimated cost`
+    : scopeNumbers.fromProfile
+      ? `${costText} estimated cost · nothing recorded in the last 30 days`
+      : `${costText} · ${scopeNumbers.recordedDays} of ${scopeNumbers.days} days recorded`;
+  const homeOnly = scoped ? ' · whole home' : '';
   // Appliances exist but none draws power (all switched off or zero hours)
   const hasUsage = totalEnergyConsumed > 0;
+
+  const renderDevice = (app: Appliance) => {
+    const watts = app.powerRating * (app.quantity || 1);
+    return (
+      <AccessibleTouchable
+        key={app.id}
+        label={`${app.name}, ${watts} Watts, ${app.isActive ? 'currently on' : 'currently off'}`}
+        hint="Toggles this device and recalculates live load"
+        style={[s.quickDeviceCard, app.isActive ? s.quickDeviceCardActive : s.quickDeviceCardInactive]}
+        onPress={() => toggleAppliance(app.id)}
+      >
+        <View style={s.quickDeviceTop}>
+          <Text style={s.quickDeviceIcon}>
+            {app.category === 'Cooling' ? '❄️' :
+             app.category === 'Heating' ? '🔥' :
+             app.category === 'Kitchen' ? '🍳' :
+             app.category === 'Lighting' ? '💡' :
+             app.category === 'Entertainment' ? '📺' :
+             app.category === 'Laundry' ? '🧺' : '⚡'}
+          </Text>
+          <View style={[s.quickStatusDot, app.isActive ? s.statusDotOn : s.statusDotOff]} />
+        </View>
+        <Text style={s.quickDeviceName} numberOfLines={1}>{app.name}</Text>
+        <Text style={s.quickDeviceWatts}>{watts} W</Text>
+        <View style={[s.quickToggleBadge, app.isActive ? s.toggleBadgeOn : s.toggleBadgeOff]}>
+          <Text style={[s.quickToggleText, app.isActive ? s.toggleTextOn : s.toggleTextOff]}>
+            {app.isActive ? '● ON' : '○ OFF'}
+          </Text>
+        </View>
+      </AccessibleTouchable>
+    );
+  };
 
   const stats = [
     { label: 'Energy', spoken: 'Energy', value: energyText, color: colors.primary },
@@ -186,15 +328,21 @@ const DashboardScreen = ({ navigation }: any) => {
         <AccessibleTouchable label="Switch home" onPress={() => navigation.navigate('Account', { screen: 'Households', initial: false })}>
           <Text style={s.heroSub}>{households.find(home => home.id === activeHouseholdId)?.name ?? 'My home'} · Manage homes</Text>
         </AccessibleTouchable>
-        <Text style={s.heroLabel} accessibilityRole="header">Monthly overview</Text>
+        <Text style={s.heroLabel} accessibilityRole="header">{heroTitle}</Text>
         <View
           style={s.heroSummary}
           accessible
-          accessibilityLabel={`Energy used this month: ${energyText}. Estimated cost: ${costText}.`}
+          accessibilityLabel={scopeNumbers
+            ? `${heroTitle}: ${energyText}. ${heroCostLine}.`
+            : `Energy used this month: ${energyText}. Estimated cost: ${costText}.`}
         >
           <Text style={s.heroValue}>{energyText}</Text>
-          <Text style={s.heroSub}>{costText} estimated cost</Text>
+          <Text style={s.heroSub}>{heroCostLine}</Text>
         </View>
+        {scopeNumbers ? <BasisPill basis={basisOf(scopeNumbers.basis)} onDark style={s.heroBasis} /> : null}
+        {scopeNumbers?.inferred ? (
+          <Text style={s.heroNote}>Older days use the room from today's layout.</Text>
+        ) : null}
 
         {/* Live Load Efficiency Aura Pill */}
         <View style={s.efficiencyBadge}>
@@ -235,12 +383,15 @@ const DashboardScreen = ({ navigation }: any) => {
             hint="Speaks your monthly energy use, cost and carbon totals"
             style={s.voiceButton}
             onPress={() => {
-              speakDashboardSummary(totalEnergyConsumed, totalCost, totalCO2Saved, treesEquivalent);
+              speakDashboardSummary(heroEnergy, heroCost, heroCo2, heroTrees);
             }}
           >
             <Text style={s.voiceButtonText}>🔊  Read summary aloud</Text>
           </AccessibleTouchable>
         )}
+
+        {/* Whole home / floor / room (renders nothing for a home without rooms) */}
+        <ScopePicker bound onDark style={s.heroScope} />
       </LinearGradient>
 
       {/* ── Quick Stats Row ── */}
@@ -277,49 +428,26 @@ const DashboardScreen = ({ navigation }: any) => {
       </View>
 
       {/* ── Active Appliance Quick Controls ── */}
-      {appliances.length > 0 && (
+      {scopeAppliances.length > 0 && (
         <View style={s.quickDevicesSection}>
           <View style={s.sectionHeaderRow}>
             <Text style={s.quickSectionTitle}>LIVE APPLIANCE SWITCHES</Text>
             <Text style={s.quickDeviceHint}>Tap to toggle load</Text>
           </View>
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            contentContainerStyle={s.quickDeviceList}
-          >
-            {appliances.map((app) => {
-              const watts = app.powerRating * (app.quantity || 1);
-              return (
-                <AccessibleTouchable
-                  key={app.id}
-                  label={`${app.name}, ${watts} Watts, ${app.isActive ? 'currently on' : 'currently off'}`}
-                  hint="Toggles this device and recalculates live load"
-                  style={[s.quickDeviceCard, app.isActive ? s.quickDeviceCardActive : s.quickDeviceCardInactive]}
-                  onPress={() => toggleAppliance(app.id)}
-                >
-                  <View style={s.quickDeviceTop}>
-                    <Text style={s.quickDeviceIcon}>
-                      {app.category === 'Cooling' ? '❄️' :
-                       app.category === 'Heating' ? '🔥' :
-                       app.category === 'Kitchen' ? '🍳' :
-                       app.category === 'Lighting' ? '💡' :
-                       app.category === 'Entertainment' ? '📺' :
-                       app.category === 'Laundry' ? '🧺' : '⚡'}
-                    </Text>
-                    <View style={[s.quickStatusDot, app.isActive ? s.statusDotOn : s.statusDotOff]} />
-                  </View>
-                  <Text style={s.quickDeviceName} numberOfLines={1}>{app.name}</Text>
-                  <Text style={s.quickDeviceWatts}>{watts} W</Text>
-                  <View style={[s.quickToggleBadge, app.isActive ? s.toggleBadgeOn : s.toggleBadgeOff]}>
-                    <Text style={[s.quickToggleText, app.isActive ? s.toggleTextOn : s.toggleTextOff]}>
-                      {app.isActive ? '● ON' : '○ OFF'}
-                    </Text>
-                  </View>
-                </AccessibleTouchable>
-              );
-            })}
-          </ScrollView>
+          {deviceGroups.map((group) => (
+            <View key={group.key} style={group.title ? s.quickDeviceGroup : undefined}>
+              {group.title ? (
+                <Text style={s.quickGroupTitle} accessibilityRole="header" numberOfLines={1}>{group.title}</Text>
+              ) : null}
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={s.quickDeviceList}
+              >
+                {group.items.map(renderDevice)}
+              </ScrollView>
+            </View>
+          ))}
         </View>
       )}
 
@@ -360,6 +488,93 @@ const DashboardScreen = ({ navigation }: any) => {
             </Text>
           </View>
         </View>
+      )}
+
+      {/* ── By room (or a gentle way in for homes without rooms) ── */}
+      {byRoom ? (
+        <Card
+          title="By room"
+          subtitle={byRoom.fromProfile ? 'Typical month from usual hours' : 'Last 30 days · whole home'}
+          icon="floor-plan"
+          action={{ label: 'All rooms', onPress: openRooms, hint: 'Opens rooms and floors' }}
+          style={s.roomCard}
+        >
+          {byRoom.rows.length === 0 ? (
+            <Text style={s.roomEmpty}>
+              Nothing used in your rooms yet. Move appliances into rooms to see where your energy goes.
+            </Text>
+          ) : (
+            <>
+              {roomSegments.length > 0 ? (
+                <View style={s.donutWrap}>
+                  <DonutChart segments={roomSegments} size={150} thickness={20} accessibilityLabel={roomSummary}>
+                    <Text style={s.donutValue}>{formatEnergy(byRoom.total)}</Text>
+                    <Text style={s.donutLabel}>{byRoom.fromProfile ? 'a month' : '30 days'}</Text>
+                  </DonutChart>
+                </View>
+              ) : null}
+              {byRoom.rows.map((row, index) => {
+                const energy = row.kind === 'unexplained' && row.kWh < 0
+                  ? `−${formatEnergy(-row.kWh)}`
+                  : formatEnergy(row.kWh);
+                const meta = row.kind === 'unexplained'
+                  ? (row.kWh < 0 ? 'Your devices add up to more than the meter' : 'Meter use your devices do not account for')
+                  : `${sharePercent(row.share)} · ${formatCost(row.cost, settings.currency)}`;
+                const content = (
+                  <>
+                    <View style={[s.roomDot, { backgroundColor: roomColor(row, index) }]} />
+                    <View style={s.roomInfo}>
+                      <Text style={s.roomName} numberOfLines={1}>{row.name}</Text>
+                      <Text style={s.roomMeta} numberOfLines={1}>{meta}</Text>
+                    </View>
+                    {row.basis ? <BasisPill basis={basisOf(row.basis)} style={s.roomBasis} /> : null}
+                    <Text style={s.roomKwh}>{energy}</Text>
+                  </>
+                );
+                const target = row.kind === 'room' ? () => openRoom(row.id)
+                  : row.kind === 'unassigned' || row.kind === 'other' ? openRooms : null;
+                return target ? (
+                  <AccessibleTouchable
+                    key={row.key}
+                    label={`${row.name}: ${energy}, ${meta}`}
+                    hint={row.kind === 'room' ? 'Opens this room' : 'Opens rooms and floors'}
+                    style={s.roomRow}
+                    onPress={target}
+                  >
+                    {content}
+                  </AccessibleTouchable>
+                ) : (
+                  <View key={row.key} style={s.roomRow} accessible accessibilityLabel={`${row.name}: ${energy}, ${meta}`}>
+                    {content}
+                  </View>
+                );
+              })}
+              {byRoom.rows.some((row) => row.inferred) ? (
+                <Text style={s.roomNote}>Some older days are placed by the room from today's layout.</Text>
+              ) : null}
+            </>
+          )}
+        </Card>
+      ) : (
+        <Card
+          title="Rooms"
+          subtitle="Optional"
+          icon="floor-plan"
+          style={s.roomCard}
+        >
+          <Text style={s.roomEmpty}>
+            Group your appliances into rooms (and floors, if you like) to see what each part of your home uses.
+          </Text>
+          <Button
+            label="Set up rooms"
+            icon="plus"
+            variant="secondary"
+            size="sm"
+            hint="Opens rooms and floors"
+            onPress={openRooms}
+            style={s.roomSetup}
+          />
+        </Card>
       )}
 
       {/* ── Quick Operations Hub ── */}
@@ -440,7 +655,7 @@ const DashboardScreen = ({ navigation }: any) => {
         <>
           {/* ── Top Consumers ── */}
           <View style={s.section}>
-            <Text style={s.sectionTitle} accessibilityRole="header">Top Consumers</Text>
+            <Text style={s.sectionTitle} accessibilityRole="header">Top Consumers{homeOnly}</Text>
             {topConsumers.slice(0, 5).map((consumer, index) => {
               const monthly = formatEnergy(consumer.monthlyConsumption);
               return (
@@ -470,7 +685,7 @@ const DashboardScreen = ({ navigation }: any) => {
           {/* ── Category Pie ── */}
           {consumptionByCategory.length > 0 && (
             <View style={s.section}>
-              <Text style={s.sectionTitle} accessibilityRole="header">By Category</Text>
+              <Text style={s.sectionTitle} accessibilityRole="header">By Category{homeOnly}</Text>
               <View style={s.chartCard} accessible accessibilityRole="image" accessibilityLabel={pieSummary}>
                 <PieChart
                   data={pieData}
@@ -489,7 +704,7 @@ const DashboardScreen = ({ navigation }: any) => {
           {/* ── Bar Chart ── */}
           {topConsumers.length > 0 && (
             <View style={s.section}>
-              <Text style={s.sectionTitle} accessibilityRole="header">Consumption Breakdown</Text>
+              <Text style={s.sectionTitle} accessibilityRole="header">Consumption Breakdown{homeOnly}</Text>
               <View style={s.chartCard} accessible accessibilityRole="image" accessibilityLabel={barSummary}>
                 <BarChart
                   data={barData}
@@ -508,7 +723,7 @@ const DashboardScreen = ({ navigation }: any) => {
 
           {/* ── Cost Breakdown ── */}
           <View style={[s.section, s.costSection]}>
-            <Text style={s.sectionTitle} accessibilityRole="header">Cost Analysis</Text>
+            <Text style={s.sectionTitle} accessibilityRole="header">Cost Analysis{homeOnly}</Text>
             <View style={s.costCard}>
               {consumptionByCategory.map((cat, i) => {
                 const cost = formatCost(cat.cost, settings.currency);
@@ -527,7 +742,7 @@ const DashboardScreen = ({ navigation }: any) => {
           <View style={[s.section, s.insightSection]}>
             <LinearGradient colors={colors.heroGradient} style={s.insightCard}>
               <Text style={s.insightEmoji} accessible={false} importantForAccessibility="no">🌱</Text>
-              <Text style={s.insightTitle} accessibilityRole="header">Savings Calculator</Text>
+              <Text style={s.insightTitle} accessibilityRole="header">Savings Calculator{homeOnly}</Text>
               <View style={s.reductionChoices} accessibilityRole="radiogroup" accessibilityLabel="Usage reduction">
                 {REDUCTION_OPTIONS.map((percent) => {
                   const checked = reductionPercent === percent;
@@ -648,6 +863,28 @@ const createStyles = (c: ThemeColors) => {
       borderRadius: Radius.pill, paddingHorizontal: Spacing.lg, paddingVertical: Spacing.sm,
     },
     voiceButtonText: { ...Typography.label, color: c.textOnDark },
+    heroBasis: { marginTop: -4, marginBottom: 12 },
+    heroNote: { ...Typography.bodySmall, color: c.textOnDarkSub, marginTop: -6, marginBottom: 12, textAlign: 'center' },
+    heroScope: { alignSelf: 'stretch', marginHorizontal: -Spacing.page, marginTop: Spacing.lg },
+
+    /* By room */
+    roomCard: { marginHorizontal: Spacing.page, marginTop: 18 },
+    roomEmpty: { ...Typography.bodySmall, color: c.textSecondary, lineHeight: 18 },
+    roomSetup: { alignSelf: 'flex-start', marginTop: Spacing.md },
+    donutWrap: { alignItems: 'center', marginTop: Spacing.sm, marginBottom: Spacing.md },
+    donutValue: { ...Typography.statSmall, color: c.text },
+    donutLabel: { ...Typography.labelSmall, color: c.textMuted, marginTop: 2 },
+    roomRow: {
+      flexDirection: 'row', alignItems: 'center', gap: 10,
+      paddingVertical: 10, borderTopWidth: 1, borderTopColor: c.divider,
+    },
+    roomDot: { width: 10, height: 10, borderRadius: 5 },
+    roomInfo: { flex: 1 },
+    roomName: { ...Typography.label, color: c.text },
+    roomMeta: { ...Typography.bodySmall, color: c.textSecondary, marginTop: 1 },
+    roomBasis: { marginLeft: 4 },
+    roomKwh: { ...Typography.label, color: c.primaryText, minWidth: 64, textAlign: 'right' },
+    roomNote: { ...Typography.bodySmall, color: c.textMuted, marginTop: Spacing.sm, fontStyle: 'italic' },
 
     /* Quick Stats */
     statsRow: {
@@ -862,6 +1099,15 @@ const createStyles = (c: ThemeColors) => {
     quickDeviceList: {
       gap: 10,
       paddingRight: Spacing.page,
+    },
+    quickDeviceGroup: {
+      marginBottom: 12,
+    },
+    quickGroupTitle: {
+      ...Typography.labelSmall,
+      color: c.textSecondary,
+      fontWeight: '700',
+      marginBottom: 6,
     },
     quickDeviceCard: {
       width: 110,

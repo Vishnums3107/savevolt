@@ -32,6 +32,9 @@ import HouseholdsScreen from '../screens/HouseholdsScreen';
 import AccountSyncScreen from '../screens/AccountSyncScreen';
 import SmartHomeScreen from '../screens/SmartHomeScreen';
 import HybridRenewableScreen from '../screens/HybridRenewableScreen';
+import RoomsScreen from '../screens/RoomsScreen';
+import RoomDetailScreen from '../screens/RoomDetailScreen';
+import FloorDetailScreen from '../screens/FloorDetailScreen';
 
 const Tab = createBottomTabNavigator();
 const Stack = createStackNavigator();
@@ -113,6 +116,9 @@ const TrackStack = () => (
     <Stack.Screen name="Audit" component={EnergyAuditScreen} />
     <Stack.Screen name="EditAppliance" component={EditApplianceScreen} />
     <Stack.Screen name="Map" component={EnergyMapScreen} />
+    <Stack.Screen name="Rooms" component={RoomsScreen} />
+    <Stack.Screen name="RoomDetail" component={RoomDetailScreen} />
+    <Stack.Screen name="FloorDetail" component={FloorDetailScreen} />
     <Stack.Screen name="SmartHome" component={SmartHomeScreen} />
     <Stack.Screen name="HybridRenewable" component={HybridRenewableScreen} />
   </Stack.Navigator>

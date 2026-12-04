@@ -29,6 +29,8 @@ import {
   SmartHomeConfig,
   DEVICE_SETTING_KEYS,
   DeviceSettingKey,
+  Floor,
+  SpaceScope,
 } from '../types';
 import {
   calculateEnergyConsumptions,
@@ -66,6 +68,18 @@ import {
 import { BADGE_DEFINITIONS, challengePoints, EMPTY_LEDGER, levelFor, mergeBadges, POINTS } from '../utils/gamification';
 import { decodeShareCode, encodeShareCode } from '../utils/shareCodes';
 import { draftCertificate, issueCertificate } from '../utils/certificates';
+import {
+  appliancesInScope,
+  deriveRoomCopies,
+  HOME_SCOPE,
+  isHomeScope,
+  isScopeValid,
+  MAX_SPACE_NAME,
+  migrateSpaces,
+  normalizeScope,
+  scopeRecords,
+  validateSpaceName,
+} from '../utils/spaces';
 
 /** Per-home keys (the original home keeps the bare key; others get a `:homeId` suffix). */
 const STORAGE_KEYS = {
@@ -77,6 +91,7 @@ const STORAGE_KEYS = {
   BADGES: '@energy_app_badges',
   SETTINGS: '@energy_app_settings',
   ROOMS: '@energy_app_rooms',
+  FLOORS: '@energy_app_floors',
   COMMUNITY_GOALS: '@energy_app_community_goals',
   CHALLENGES: '@energy_app_challenges',
   SNAPSHOTS: '@energy_app_snapshots',
@@ -156,6 +171,14 @@ const slug = (text: string) => text.toLowerCase().replace(/[^a-z0-9]+/g, '-').re
 
 const INITIAL_BADGES: Badge[] = BADGE_DEFINITIONS.map((badge) => ({ ...badge }));
 
+/** A full Room object (legacy addRoom callers) rather than the new { name, floorId, icon } input. */
+const isLegacyRoom = (input: RoomInput | Room): input is Room =>
+  typeof (input as Room).id === 'string' && Array.isArray((input as Room).appliances);
+
+/** Next display order after the highest one in the list. */
+const nextOrder = (items: { order?: number }[]) =>
+  items.reduce((next, item) => (typeof item.order === 'number' && Number.isFinite(item.order) ? Math.max(next, item.order + 1) : next), items.length);
+
 export interface ScoreSummary {
   name: string;
   points: number;
@@ -166,6 +189,19 @@ export interface ScoreSummary {
   streak: number;
   badges: number;
 }
+
+/** A new room. A full legacy Room object is also accepted (older callers pass one). */
+export interface RoomInput {
+  name: string;
+  floorId?: string;
+  icon?: string;
+}
+
+/**
+ * Changes to a room. `floorId: null` (or '') takes it off its floor. `appliances` is the legacy
+ * way to set membership: listed appliances move into the room, others in it leave.
+ */
+export type RoomUpdate = Partial<Omit<Room, 'id' | 'floorId'>> & { floorId?: string | null };
 
 export interface ImportResult {
   kind: 'score' | 'goal' | 'contribution';
@@ -189,6 +225,9 @@ export interface EnergyStore {
   weatherData: WeatherData | null;
   dashboardData: DashboardData | null;
   rooms: Room[];
+  floors: Floor[];
+  /** Room/floor the insight screens are filtered to. UI state only: not saved, back to home on load or home switch. */
+  insightScope: SpaceScope;
   communityGoals: CommunityGoal[];
   challenges: Challenge[];
   snapshots: DailySnapshot[];
@@ -237,10 +276,15 @@ export interface EnergyStore {
   deleteAppliance: (id: string) => Promise<void>;
   toggleAppliance: (id: string) => Promise<void>;
   setMeasuredWatts: (id: string, watts: number | null) => Promise<void>;
+  /** Switches several appliances on or off with one write; returns how many changed. */
+  setAppliancesActive: (ids: string[], isActive: boolean) => Promise<number>;
 
   // Usage
-  /** Saves what actually ran on a day (hours per appliance). */
-  logDay: (date: string, hours: Record<string, number>, note?: string) => Promise<UsageRecord>;
+  /**
+   * Saves what actually ran on a day (hours per appliance). With `roomId`, only that room's
+   * appliances are confirmed: the rest keep the day's earlier hours (or their usual hours).
+   */
+  logDay: (date: string, hours: Record<string, number>, note?: string, opts?: { roomId?: string }) => Promise<UsageRecord>;
   deleteUsageRecord: (id: string) => Promise<void>;
   addMeterReading: (reading: { value: number; takenAt: string; note?: string }) => Promise<{ daysUpdated: number }>;
   deleteMeterReading: (id: string) => Promise<void>;
@@ -259,12 +303,24 @@ export interface EnergyStore {
   updateGoal: (id: string, updates: Partial<UserGoal>) => Promise<void>;
   deleteGoal: (id: string) => Promise<void>;
 
-  // Rooms
-  addRoom: (room: Room) => Promise<void>;
-  updateRoom: (id: string, updates: Partial<Room>) => Promise<void>;
-  deleteRoom: (id: string) => Promise<void>;
+  // Rooms and floors
+  /** Creates a room and returns its id. Names are unique per floor. */
+  addRoom: (input: RoomInput | Room) => Promise<string>;
+  updateRoom: (id: string, updates: RoomUpdate) => Promise<void>;
+  /** Deletes a room; its appliances become unassigned (or move to `moveToRoomId`). */
+  deleteRoom: (id: string, moveToRoomId?: string) => Promise<void>;
   assignApplianceToRoom: (applianceId: string, roomId: string) => Promise<void>;
   unassignAppliance: (applianceId: string) => Promise<void>;
+  /** Moves an appliance to a room, or out of every room with null. */
+  setApplianceRoom: (applianceId: string, roomId: string | null) => Promise<void>;
+  addFloor: (name: string) => Promise<string>;
+  updateFloor: (id: string, updates: { name?: string; order?: number }) => Promise<void>;
+  /** Deletes a floor; its rooms stay, without a floor. */
+  deleteFloor: (id: string) => Promise<void>;
+  moveRoomToFloor: (roomId: string, floorId: string | null) => Promise<void>;
+  /** Orders floors as listed (lowest first); unlisted floors keep their order after them. */
+  reorderFloors: (ids: string[]) => Promise<void>;
+  setInsightScope: (scope: SpaceScope) => void;
 
   // Shared goals
   addCommunityGoal: (goal: Omit<CommunityGoal, 'id' | 'createdAt' | 'currentEnergy' | 'isAchieved'> & { id?: string; createdAt?: string }) => Promise<string>;
@@ -399,10 +455,14 @@ export const useEnergyStore = create<EnergyStore>((set, get) => {
     let records = get().usageRecords.flatMap((record): UsageRecord[] => {
       if (record.source !== 'meter' || usage.has(toDayKey(record.date))) return [record];
       if (record.applianceHours) {
-        return [buildDayRecord({
-          id: record.id, date: toDayKey(record.date), appliances: record.appliances, hours: record.applianceHours,
-          settings, source: 'logged', note: record.note,
-        })];
+        return [{
+          ...buildDayRecord({
+            id: record.id, date: toDayKey(record.date), appliances: record.appliances, hours: record.applianceHours,
+            settings, source: 'logged', note: record.note,
+          }),
+          // Room-by-room logs keep which hours were confirmed
+          ...(record.confirmedAppliances ? { confirmedAppliances: record.confirmedAppliances } : {}),
+        }];
       }
       return [];
     });
@@ -419,6 +479,7 @@ export const useEnergyStore = create<EnergyStore>((set, get) => {
         source: 'meter',
         baselineKwh: existing?.baselineKwh ?? round(profile, 4),
         ...(existing?.applianceHours ? { applianceHours: existing.applianceHours } : {}),
+        ...(existing?.applianceHours && existing.confirmedAppliances ? { confirmedAppliances: existing.confirmedAppliances } : {}),
         ...(existing?.note ? { note: existing.note } : {}),
       };
       if (index >= 0) records[index] = meterRecord;
@@ -430,14 +491,104 @@ export const useEnergyStore = create<EnergyStore>((set, get) => {
     return usage.size;
   };
 
+  /**
+   * Records and appliances a goal or challenge scope covers. Home (or a scope whose room/floor is
+   * gone) gets the store's own lists, so whole-home results are exactly as before. Results are
+   * cached per scope for one sync pass.
+   */
+  const scopeResolver = () => {
+    const { usageRecords, appliances, rooms, floors, settings } = get();
+    const cache = new Map<string, { records: UsageRecord[]; appliances: Appliance[] }>();
+    return (scope: SpaceScope | undefined) => {
+      const valid = normalizeScope(scope, rooms, floors);
+      if (valid.kind === 'home') return { records: usageRecords, appliances };
+      const key = valid.kind === 'room' ? `room:${valid.roomId}` : `floor:${valid.floorId}`;
+      let data = cache.get(key);
+      if (!data) {
+        data = {
+          records: scopeRecords(usageRecords, valid, { appliances, rooms, floors, settings }),
+          appliances: appliancesInScope(valid, appliances, rooms),
+        };
+        cache.set(key, data);
+      }
+      return data;
+    };
+  };
+
+  /** Scope to store on a goal/challenge: absent for the whole home; throws when the room/floor is gone. */
+  const cleanScope = (scope: SpaceScope | undefined): SpaceScope | undefined => {
+    if (!scope || isHomeScope(scope)) return undefined;
+    if (!isScopeValid(scope, get().rooms, get().floors)) throw new Error('That room or floor no longer exists.');
+    return scope;
+  };
+
+  /**
+   * A reminder targets General, one room or one appliance: a roomId whose room is gone is
+   * cleared, and when both targets are set only `prefer` is kept.
+   */
+  const tidyReminder = (reminder: Reminder, prefer: 'room' | 'appliance'): Reminder => {
+    let next = reminder;
+    if ('roomId' in next && !(next.roomId && get().rooms.some((room) => room.id === next.roomId))) next = omit(next, 'roomId');
+    if ('applianceId' in next && !next.applianceId) next = omit(next, 'applianceId');
+    if (next.roomId && next.applianceId) next = omit(next, prefer === 'room' ? 'applianceId' : 'roomId');
+    return next;
+  };
+
+  /** An appliance's roomId only when that room exists (unknown rooms are cleared). */
+  const withKnownRoom = (appliance: Appliance): Appliance =>
+    appliance.roomId && get().rooms.some((room) => room.id === appliance.roomId)
+      ? appliance
+      : 'roomId' in appliance ? omit(appliance, 'roomId') : appliance;
+
+  /**
+   * Saves rooms/floors/appliances after a membership change: rebuilds every room's appliance
+   * copy from Appliance.roomId and writes only the lists that changed.
+   */
+  const commitSpaces = async (next: { appliances?: Appliance[]; rooms?: Room[]; floors?: Floor[] }) => {
+    const state = get();
+    const appliances = next.appliances ?? state.appliances;
+    const floors = next.floors ?? state.floors;
+    const derived = deriveRoomCopies(appliances, next.rooms ?? state.rooms);
+    const roomsChanged = derived.length !== state.rooms.length || derived.some((room, index) => room !== state.rooms[index]);
+    const rooms = roomsChanged ? derived : state.rooms;
+    set({ appliances, rooms, floors, insightScope: normalizeScope(state.insightScope, rooms, floors) });
+    const writes: Promise<void>[] = [];
+    if (appliances !== state.appliances) writes.push(writeJson(STORAGE_KEYS.APPLIANCES, appliances));
+    if (roomsChanged) writes.push(writeJson(STORAGE_KEYS.ROOMS, rooms));
+    if (floors !== state.floors) writes.push(writeJson(STORAGE_KEYS.FLOORS, floors));
+    await Promise.all(writes);
+  };
+
+  /** Moves goals and challenges whose scope matches to `replacement` (home = no scope). */
+  const rescopeTargets = async (matches: (scope: SpaceScope) => boolean, replacement: SpaceScope) => {
+    const apply = <T extends { scope?: SpaceScope }>(item: T): T => {
+      if (!item.scope || !matches(item.scope)) return item;
+      return isHomeScope(replacement) ? omit(item, 'scope') : { ...item, scope: replacement };
+    };
+    const { goals, challenges } = get();
+    const nextGoals = goals.map(apply);
+    const nextChallenges = challenges.map(apply);
+    if (nextGoals.some((goal, index) => goal !== goals[index])) {
+      set({ goals: nextGoals });
+      await writeJson(STORAGE_KEYS.GOALS, nextGoals);
+    }
+    if (nextChallenges.some((challenge, index) => challenge !== challenges[index])) {
+      set({ challenges: nextChallenges });
+      await writeJson(STORAGE_KEYS.CHALLENGES, nextChallenges);
+    }
+  };
+
   const syncChallengesInternal = () => {
     const { challenges, usageRecords, settings } = get();
     if (challenges.length === 0) return;
     const now = new Date();
     const newlyCompleted: Challenge[] = [];
     let changed = false;
+    const resolve = scopeResolver();
     const updated = challenges.map((challenge) => {
-      const result = evaluateChallenge(challenge, usageRecords, settings.electricityRate, now);
+      // Only energy/cost challenges can cover a room or floor; streaks and habits are home-wide
+      const records = challenge.type === 'energy' || challenge.type === 'cost' ? resolve(challenge.scope).records : usageRecords;
+      const result = evaluateChallenge(challenge, records, settings.electricityRate, now);
       if (result.currentProgress === challenge.currentProgress && result.status === challenge.status &&
           result.isCompleted === challenge.isCompleted && result.completedAt === challenge.completedAt) {
         return challenge;
@@ -503,7 +654,8 @@ export const useEnergyStore = create<EnergyStore>((set, get) => {
       'updateTimer', 'removeTimer', 'dismissInsight', 'restoreInsight', 'markInsightDone', 'undoInsightDone',
       'toggleInsightSaved', 'applyApplianceChange', 'undoInsight', 'importShareCode', 'removeFriend',
       'appendChatMessages', 'updateChatMessage', 'clearChat', 'updateSmartHome', 'resetHouseholdData',
-      'resetOnboarding', 'addAppliances', 'clearDemoData',
+      'resetOnboarding', 'addAppliances', 'clearDemoData', 'setApplianceRoom', 'addFloor', 'updateFloor',
+      'deleteFloor', 'moveRoomToFloor', 'reorderFloors', 'setAppliancesActive',
     ] as const;
     for (const key of keys) {
       const action = state[key] as (...args: unknown[]) => Promise<unknown>;
@@ -536,6 +688,8 @@ export const useEnergyStore = create<EnergyStore>((set, get) => {
   weatherData: null,
   dashboardData: null,
   rooms: [],
+  floors: [],
+  insightScope: HOME_SCOPE,
   communityGoals: [],
   challenges: [],
   snapshots: [],
@@ -613,7 +767,7 @@ export const useEnergyStore = create<EnergyStore>((set, get) => {
     const { electricityRate, currency, co2Factor, weatherLocation } = state.settings;
     return JSON.parse(JSON.stringify({
       appliances: state.appliances, usageRecords: state.usageRecords, reminders: state.reminders,
-      goals: state.goals, streak: state.streak, badges: state.badges, rooms: state.rooms,
+      goals: state.goals, streak: state.streak, badges: state.badges, rooms: state.rooms, floors: state.floors,
       communityGoals: state.communityGoals, challenges: state.challenges, snapshots: state.snapshots,
       activeTimers: state.activeTimers, settings: { electricityRate, currency, co2Factor, weatherLocation },
       meterReadings: state.meterReadings, points: state.points, insightState: state.insightState,
@@ -647,6 +801,7 @@ export const useEnergyStore = create<EnergyStore>((set, get) => {
     if (data.insightState) values.push([STORAGE_KEYS.INSIGHTS, data.insightState]);
     if (data.certificates) values.push([STORAGE_KEYS.CERTIFICATES, data.certificates]);
     if (data.bills) values.push([STORAGE_KEYS.BILLS, data.bills]);
+    if (data.floors) values.push([STORAGE_KEYS.FLOORS, data.floors]);
     await AsyncStorage.multiSet(values.map(([key, value]) => [storageKey(key, id), JSON.stringify(value)]));
     const households = [...get().households, household];
     await AsyncStorage.setItem(HOUSEHOLDS_KEY, JSON.stringify(households));
@@ -659,9 +814,9 @@ export const useEnergyStore = create<EnergyStore>((set, get) => {
     await AsyncStorage.multiRemove(keys.map((key) => storageKey(key)));
     set({
       appliances: [], usageRecords: [], reminders: [], goals: [], streak: EMPTY_STREAK, badges: mergeBadges([]),
-      rooms: [], communityGoals: [], challenges: [], snapshots: [], activeTimers: [], meterReadings: [],
-      points: EMPTY_LEDGER, insightState: EMPTY_INSIGHTS, certificates: [], bills: [], chatMessages: [],
-      isDemoData: false,
+      rooms: [], floors: [], insightScope: HOME_SCOPE, communityGoals: [], challenges: [], snapshots: [],
+      activeTimers: [], meterReadings: [], points: EMPTY_LEDGER, insightState: EMPTY_INSIGHTS, certificates: [],
+      bills: [], chatMessages: [], isDemoData: false,
     });
     get().refreshDashboard();
   },
@@ -674,7 +829,7 @@ export const useEnergyStore = create<EnergyStore>((set, get) => {
   // ─── Derived data ───────────────────────────────────────────────
 
   refreshDashboard: () => {
-    const { appliances, settings, weatherData } = get();
+    const { appliances, settings, weatherData, rooms } = get();
     if (appliances.length === 0) {
       set({ dashboardData: null, tips: [] });
       get().syncProgress();
@@ -703,11 +858,14 @@ export const useEnergyStore = create<EnergyStore>((set, get) => {
       }
     });
 
-    const energyTips = generateEnergyTips(appliances, consumptions);
+    // Rooms only add room names, appliance/room tags and room-level tips; ids never change
+    const energyTips = generateEnergyTips(appliances, consumptions, rooms);
     const weatherTips = weatherData
       ? getWeatherBasedTips(weatherData.temperature, weatherData.season, weatherData.humidity, appliances)
       : [];
-    const predictiveTips = PredictionEngine.generatePredictiveTips(appliances, weatherData, settings.electricityRate, settings.co2Factor, settings.currency);
+    const predictiveTips = PredictionEngine.generatePredictiveTips(
+      appliances, weatherData, settings.electricityRate, settings.co2Factor, settings.currency, rooms,
+    );
     // One tip per id: the first source wins
     const seen = new Set<string>();
     const tips = [...energyTips, ...weatherTips, ...predictiveTips].filter((tip) => {
@@ -723,8 +881,11 @@ export const useEnergyStore = create<EnergyStore>((set, get) => {
     const { goals, usageRecords, appliances, settings } = get();
     if (goals.length === 0) return;
     const now = new Date();
+    const resolve = scopeResolver();
     const updatedGoals = goals.map((goal) => {
-      const result = evaluateGoal(goal, usageRecords, appliances, settings, now);
+      // Room/floor goals see only that space's share of each day (home goals: unchanged)
+      const scoped = goal.scope ? resolve(goal.scope) : { records: usageRecords, appliances };
+      const result = evaluateGoal(goal, scoped.records, scoped.appliances, settings, now);
       return {
         ...goal,
         currentValue: result.currentValue,
@@ -774,7 +935,7 @@ export const useEnergyStore = create<EnergyStore>((set, get) => {
         storedStreak, storedBadges, storedSettings, storedRooms,
         storedCommunityGoals, storedChallenges, storedSnapshots, storedTimers,
         storedOnboarding, storedMeter, storedPoints, storedInsights, storedCertificates,
-        storedBills, storedChat, storedSmartHome, storedDemo,
+        storedBills, storedChat, storedSmartHome, storedDemo, storedFloors,
       ] = await Promise.all([
         read(STORAGE_KEYS.APPLIANCES),
         read(STORAGE_KEYS.USAGE_RECORDS),
@@ -797,6 +958,7 @@ export const useEnergyStore = create<EnergyStore>((set, get) => {
         read(STORAGE_KEYS.CHAT),
         read(STORAGE_KEYS.SMART_HOME),
         read(STORAGE_KEYS.DEMO),
+        read(STORAGE_KEYS.FLOORS),
       ]);
 
       const homeSettings = parseStored<Partial<AppSettings>>(storedSettings, {});
@@ -820,18 +982,32 @@ export const useEnergyStore = create<EnergyStore>((set, get) => {
       const ledger = parseStored<PointsLedger>(storedPoints, EMPTY_LEDGER);
       const insights = parseStored<InsightState>(storedInsights, EMPTY_INSIGHTS);
       const smartHome = parseStored<SmartHomeConfig>(storedSmartHome, DEFAULT_SMART_HOME);
+      // Rooms: Appliance.roomId is the source of truth; legacy room lists are adopted once
+      const floors = parseStored<Floor[]>(storedFloors, []).filter((floor) =>
+        Boolean(floor) && typeof floor.id === 'string' && typeof floor.name === 'string');
+      const spaces = migrateSpaces(
+        parseStored<Appliance[]>(storedAppliances, []),
+        parseStored<Room[]>(storedRooms, []).filter((room) => Boolean(room) && typeof room.id === 'string'),
+        floors,
+      );
+      if (spaces.changed) {
+        writeHomeData(STORAGE_KEYS.APPLIANCES, JSON.stringify(spaces.appliances), activeHouseholdId).catch(console.error);
+        writeHomeData(STORAGE_KEYS.ROOMS, JSON.stringify(spaces.rooms), activeHouseholdId).catch(console.error);
+      }
 
       set({
         households, activeHouseholdId,
         weatherData: null,
-        appliances: parseStored(storedAppliances, []),
+        appliances: spaces.appliances,
         usageRecords: parseStored(storedRecords, []),
         reminders: parseStored(storedReminders, []),
         goals: parseStored(storedGoals, []),
         streak: parseStored(storedStreak, EMPTY_STREAK),
         badges: mergeBadges(parseStored(storedBadges, INITIAL_BADGES)),
         settings: loadedSettings,
-        rooms: parseStored(storedRooms, []),
+        rooms: spaces.rooms,
+        floors,
+        insightScope: HOME_SCOPE,
         communityGoals: parseStored(storedCommunityGoals, []),
         challenges: parseStored(storedChallenges, []),
         snapshots: parseStored(storedSnapshots, []),
@@ -873,15 +1049,35 @@ export const useEnergyStore = create<EnergyStore>((set, get) => {
   },
 
   loadDemoData: async () => {
-    const { appliances, usageRecords, rooms } = generateDemoData(get().settings);
-    set({ appliances, usageRecords, isDemoData: true });
+    const demo = generateDemoData(get().settings);
+    // Sample rooms/floors only fill an empty layout; the user's own rooms are never replaced
+    const useDemoRooms = get().rooms.length === 0;
+    const useDemoFloors = useDemoRooms && get().floors.length === 0;
+    const floors = useDemoFloors ? demo.floors : get().floors;
+    const spaces = migrateSpaces(demo.appliances, useDemoRooms ? demo.rooms : get().rooms, floors);
+    // With the user's own rooms kept, the sample rooms do not exist: the history's snapshot copies
+    // follow the appliances (unassigned) instead of pointing at missing rooms
+    const roomOfAppliance = new Map(spaces.appliances.map((a) => [a.id, a.roomId]));
+    const usageRecords = useDemoRooms ? demo.usageRecords : demo.usageRecords.map((record) => ({
+      ...record,
+      appliances: record.appliances.map((copy) => {
+        const roomId = roomOfAppliance.get(copy.id);
+        return roomId ? { ...copy, roomId } : omit(copy, 'roomId');
+      }),
+    }));
+    set({ appliances: spaces.appliances, usageRecords, isDemoData: true });
     await writeHomeData(STORAGE_KEYS.DEMO, 'true');
-    await writeHomeData(STORAGE_KEYS.APPLIANCES, JSON.stringify(appliances));
+    await writeHomeData(STORAGE_KEYS.APPLIANCES, JSON.stringify(spaces.appliances));
     await writeHomeData(STORAGE_KEYS.USAGE_RECORDS, JSON.stringify(usageRecords));
-    if (get().rooms.length === 0) {
-      set({ rooms });
-      await writeJson(STORAGE_KEYS.ROOMS, rooms);
+    if (useDemoRooms || spaces.rooms !== get().rooms) {
+      set({ rooms: spaces.rooms });
+      await writeJson(STORAGE_KEYS.ROOMS, spaces.rooms);
     }
+    if (useDemoFloors) {
+      set({ floors });
+      await writeJson(STORAGE_KEYS.FLOORS, floors);
+    }
+    set({ insightScope: normalizeScope(get().insightScope, get().rooms, get().floors) });
     get().refreshDashboard();
   },
 
@@ -889,17 +1085,17 @@ export const useEnergyStore = create<EnergyStore>((set, get) => {
 
   addAppliance: async (applianceData) => {
     const { appliances, awardBadge, updateStreak, refreshDashboard } = get();
-    const newAppliance: Appliance = {
+    const newAppliance: Appliance = withKnownRoom({
       ...applianceData,
       id: uid('appliance'),
       createdAt: new Date().toISOString(),
-    };
+    });
     const updated = [...appliances, newAppliance];
-    set({ appliances: updated });
-    await writeHomeData(STORAGE_KEYS.APPLIANCES, JSON.stringify(updated));
+    await commitSpaces({ appliances: updated });
     if (updated.length === 1) await awardBadge('badge-1');
     await updateStreak();
     refreshDashboard();
+    if (newAppliance.roomId) await get().checkAchievements();
     return newAppliance.id;
   },
 
@@ -907,23 +1103,32 @@ export const useEnergyStore = create<EnergyStore>((set, get) => {
     if (items.length === 0) return [];
     const { appliances } = get();
     const createdAt = new Date().toISOString();
-    const created: Appliance[] = items.map((item) => ({ ...item, id: uid('appliance'), createdAt }));
+    const created: Appliance[] = items.map((item) => withKnownRoom({ ...item, id: uid('appliance'), createdAt }));
     const updated = [...appliances, ...created];
-    set({ appliances: updated });
-    await writeHomeData(STORAGE_KEYS.APPLIANCES, JSON.stringify(updated));
+    await commitSpaces({ appliances: updated });
     if (appliances.length === 0) await get().awardBadge('badge-1');
     await get().updateStreak();
     get().refreshDashboard();
+    if (created.some((appliance) => appliance.roomId)) await get().checkAchievements();
     return created.map((appliance) => appliance.id);
   },
 
   updateAppliance: async (id, updates) => {
     const { appliances, refreshDashboard } = get();
-    const updated = appliances.map((app) => (app.id === id ? { ...app, ...updates } : app));
-    set({ appliances: updated });
-    await writeHomeData(STORAGE_KEYS.APPLIANCES, JSON.stringify(updated));
+    const movesRoom = 'roomId' in updates;
+    const updated = appliances.map((app) => {
+      if (app.id !== id) return app;
+      const next = { ...app, ...updates };
+      return movesRoom ? withKnownRoom(next) : next;
+    });
+    if (movesRoom) {
+      await commitSpaces({ appliances: updated });
+    } else {
+      set({ appliances: updated });
+      await writeHomeData(STORAGE_KEYS.APPLIANCES, JSON.stringify(updated));
+    }
     refreshDashboard();
-    if (updates.hardwareLink) await get().checkAchievements();
+    if (updates.hardwareLink || (movesRoom && updates.roomId)) await get().checkAchievements();
   },
 
   deleteAppliance: async (id) => {
@@ -966,17 +1171,64 @@ export const useEnergyStore = create<EnergyStore>((set, get) => {
     await writeJson(STORAGE_KEYS.APPLIANCES, updated);
   },
 
+  setAppliancesActive: async (ids, isActive) => {
+    const targets = new Set(ids);
+    let changed = 0;
+    const updated = get().appliances.map((app) => {
+      if (!targets.has(app.id) || app.isActive === isActive) return app;
+      changed += 1;
+      return { ...app, isActive };
+    });
+    if (changed === 0) return 0;
+    set({ appliances: updated });
+    await writeJson(STORAGE_KEYS.APPLIANCES, updated);
+    get().refreshDashboard();
+    return changed;
+  },
+
   // ─── Usage ──────────────────────────────────────────────────────
 
-  logDay: async (date, hours, note) => {
-    const { appliances, settings, usageRecords } = get();
+  logDay: async (date, hours, note, opts) => {
+    const { appliances, settings, usageRecords, rooms } = get();
     if (appliances.length === 0) throw new Error('Add an appliance before logging a day.');
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new Error('Choose a valid day.');
     if (date > today()) throw new Error('You can only log today or earlier.');
-    const existing = usageRecords.find((r) => toDayKey(r.date) === date);
+    const existing: UsageRecord | undefined = normalizeRecords(usageRecords.filter((r) => toDayKey(r.date) === date))[0];
+    let dayAppliances = appliances;
+    let dayHours = hours;
+    let confirmedAppliances: string[] | undefined;
+    let dayNote = note?.trim() || undefined;
+    if (opts?.roomId) {
+      // Room-by-room logging: confirm this room, keep everything else as the day already had it
+      if (!rooms.some((room) => room.id === opts.roomId)) throw new Error('This room no longer exists.');
+      const roomAppliances = appliances.filter((a) => a.roomId === opts.roomId);
+      if (roomAppliances.length === 0) throw new Error('Add an appliance to this room before logging it.');
+      const current = new Map(roomAppliances.map((a) => [a.id, a]));
+      // Outside the room the day keeps its own snapshot copies (their room, watts and devices
+      // deleted since), so logging one room never rewrites another room's history
+      const base = existing ? existing.appliances : appliances;
+      dayAppliances = [
+        ...base.map((copy) => current.get(copy.id) ?? copy),
+        ...roomAppliances.filter((a) => !base.some((copy) => copy.id === a.id)),
+      ];
+      const previous = existing?.applianceHours;
+      // An earlier full log confirmed everything; an earlier room log confirmed its own list
+      const before = new Set(previous && existing && isMeasured(existing) ? existing.confirmedAppliances ?? Object.keys(previous) : []);
+      // Unconfirmed devices run at their snapshot's usual hours, exactly what the baseline counts,
+      // so a partial day only books savings from the hours the user confirmed
+      dayHours = Object.fromEntries(dayAppliances.map((a) => [a.id, current.has(a.id)
+        ? hours[a.id] ?? 0
+        : before.has(a.id) && previous?.[a.id] !== undefined ? previous[a.id] : a.isActive ? a.hoursPerDay : 0]));
+      const confirmed = new Set([...before, ...current.keys()]);
+      confirmedAppliances = dayAppliances.every((a) => confirmed.has(a.id))
+        ? undefined
+        : dayAppliances.filter((a) => confirmed.has(a.id)).map((a) => a.id);
+      dayNote = dayNote ?? existing?.note;
+    }
     let record = buildDayRecord({
-      id: existing?.id ?? `record-${date}`, date, appliances, hours, settings, source: 'logged', note: note?.trim() || undefined,
+      id: existing?.id ?? `record-${date}`, date, appliances: dayAppliances, hours: dayHours, settings, source: 'logged', note: dayNote,
     });
+    if (confirmedAppliances) record = { ...record, confirmedAppliances };
     if (existing?.source === 'meter') {
       // The meter is ground truth for the total; keep the hours as the breakdown
       record = { ...record, source: 'meter', totalConsumption: existing.totalConsumption, totalCost: existing.totalCost, totalCO2: existing.totalCO2 };
@@ -1076,14 +1328,16 @@ export const useEnergyStore = create<EnergyStore>((set, get) => {
   // ─── Reminders ──────────────────────────────────────────────────
 
   addReminder: async (reminderData) => {
-    const newReminder = { ...reminderData, id: uid('reminder') };
+    const newReminder = tidyReminder({ ...reminderData, id: uid('reminder') }, 'room');
     const updated = [...get().reminders, newReminder];
     set({ reminders: updated });
     await writeHomeData(STORAGE_KEYS.REMINDERS, JSON.stringify(updated));
   },
 
   updateReminder: async (id, updates) => {
-    const updated = get().reminders.map((r) => (r.id === id ? { ...r, ...updates } : r));
+    // The target the update names wins when both a room and an appliance end up set
+    const prefer = updates.applianceId && !updates.roomId ? 'appliance' : 'room';
+    const updated = get().reminders.map((r) => (r.id === id ? tidyReminder({ ...r, ...updates, id }, prefer) : r));
     set({ reminders: updated });
     await writeHomeData(STORAGE_KEYS.REMINDERS, JSON.stringify(updated));
   },
@@ -1098,8 +1352,10 @@ export const useEnergyStore = create<EnergyStore>((set, get) => {
 
   addGoal: async (goalData) => {
     if (!Number.isFinite(goalData.target) || goalData.target <= 0) throw new Error('Enter a limit greater than zero.');
+    const scope = cleanScope(goalData.scope);
     const newGoal: UserGoal = {
-      ...goalData,
+      ...omit(goalData, 'scope'),
+      ...(scope ? { scope } : {}),
       id: uid('goal'),
       currentValue: 0,
       isAchieved: false,
@@ -1112,7 +1368,14 @@ export const useEnergyStore = create<EnergyStore>((set, get) => {
   },
 
   updateGoal: async (id, updates) => {
-    const updated = get().goals.map((g) => (g.id === id ? { ...g, ...updates } : g));
+    const changesScope = 'scope' in updates;
+    const scope = changesScope ? cleanScope(updates.scope) : undefined;
+    const updated = get().goals.map((g) => {
+      if (g.id !== id) return g;
+      const next = { ...g, ...updates };
+      if (!changesScope) return next;
+      return scope ? { ...next, scope } : omit(next, 'scope');
+    });
     set({ goals: updated });
     await writeHomeData(STORAGE_KEYS.GOALS, JSON.stringify(updated));
     get().syncGoals();
@@ -1234,7 +1497,9 @@ export const useEnergyStore = create<EnergyStore>((set, get) => {
     if (appliances.length > 0) ids.push('badge-1');
     if (streak.currentStreak >= 7) ids.push('badge-2');
     if (meterReadings.length > 0) ids.push('badge-5');
-    if (rooms.filter((room) => room.appliances.length > 0).length >= 3) ids.push('badge-6');
+    // Room Planner: three rooms with at least one appliance in each
+    const usedRooms = new Set(appliances.filter((a) => a.roomId && rooms.some((room) => room.id === a.roomId)).map((a) => a.roomId));
+    if (usedRooms.size >= 3) ids.push('badge-6');
     if (challenges.some((c) => c.isCompleted)) ids.push('badge-7');
     if (streak.currentStreak >= 30) ids.push('badge-8');
     if (points.events.filter((e) => e.key.startsWith('rec:')).length >= 3) ids.push('badge-9');
@@ -1249,36 +1514,173 @@ export const useEnergyStore = create<EnergyStore>((set, get) => {
 
   // ─── Rooms ──────────────────────────────────────────────────────
 
-  addRoom: async (room) => {
-    const updated = [...get().rooms, room];
-    set({ rooms: updated });
-    await writeHomeData(STORAGE_KEYS.ROOMS, JSON.stringify(updated));
+  addRoom: async (input) => {
+    const { rooms, floors, appliances } = get();
+    const legacy = isLegacyRoom(input) ? input : null;
+    const floorId = input.floorId || undefined;
+    if (floorId && !floors.some((floor) => floor.id === floorId)) throw new Error('That floor no longer exists.');
+    const name = validateSpaceName(input.name, rooms.filter((r) => (r.floorId ?? '') === (floorId ?? '')).map((r) => r.name), 'room');
+    // Older callers pass their own id; keep it unless it is malformed or taken
+    const id = legacy && /^[a-zA-Z0-9_-]{1,160}$/.test(legacy.id) && !rooms.some((r) => r.id === legacy.id) ? legacy.id : uid('room');
+    const position = legacy?.position && Number.isFinite(legacy.position.x) && Number.isFinite(legacy.position.y)
+      ? legacy.position
+      : { x: rooms.length % 2, y: Math.floor(rooms.length / 2) };
+    const icon = input.icon?.trim();
+    const room: Room = {
+      id, name, appliances: [], position,
+      ...(floorId ? { floorId } : {}),
+      ...(icon ? { icon } : {}),
+      order: nextOrder(rooms),
+      createdAt: legacy?.createdAt ?? new Date().toISOString(),
+    };
+    // Legacy objects may list appliances: those without a room join it
+    const listed = new Set(legacy?.appliances ?? []);
+    const updatedAppliances = listed.size === 0 ? appliances : appliances.map((a) =>
+      listed.has(a.id) && !(a.roomId && rooms.some((r) => r.id === a.roomId)) ? { ...a, roomId: id } : a);
+    await commitSpaces({ appliances: updatedAppliances, rooms: [...rooms, room] });
+    if (updatedAppliances !== appliances) get().syncProgress();
     await get().checkAchievements();
+    return id;
   },
   updateRoom: async (id, updates) => {
-    const updated = get().rooms.map((r) => (r.id === id ? { ...r, ...updates } : r));
-    set({ rooms: updated });
-    await writeHomeData(STORAGE_KEYS.ROOMS, JSON.stringify(updated));
+    const { rooms, floors, appliances } = get();
+    const room = rooms.find((r) => r.id === id);
+    if (!room) throw new Error('This room no longer exists.');
+    const floorId = 'floorId' in updates ? updates.floorId || undefined : room.floorId;
+    if (floorId && floorId !== room.floorId && !floors.some((floor) => floor.id === floorId)) throw new Error('That floor no longer exists.');
+    const movesFloor = floorId !== room.floorId;
+    // Re-check the name only when it really changes (or the room joins other neighbours), so a
+    // sheet that sends the unchanged name back still saves next to an older duplicate
+    const clean = (text: string) => (text ?? '').trim().replace(/\s+/g, ' ');
+    const renames = updates.name !== undefined && clean(updates.name).toLowerCase() !== clean(room.name).toLowerCase();
+    const name = renames || movesFloor
+      ? validateSpaceName(updates.name ?? room.name,
+        rooms.filter((r) => r.id !== id && (r.floorId ?? '') === (floorId ?? '')).map((r) => r.name), 'room')
+      : updates.name !== undefined ? clean(updates.name) : room.name;
+    let next: Room = { ...room, name };
+    next = floorId ? { ...next, floorId } : omit(next, 'floorId');
+    if ('icon' in updates) next = updates.icon?.trim() ? { ...next, icon: updates.icon.trim() } : omit(next, 'icon');
+    if (typeof updates.order === 'number' && Number.isFinite(updates.order)) next.order = updates.order;
+    if (updates.position && Number.isFinite(updates.position.x) && Number.isFinite(updates.position.y)) next.position = updates.position;
+    // Legacy membership edit: listed appliances move here, the rest leave
+    let updatedAppliances = appliances;
+    if (Array.isArray(updates.appliances)) {
+      const listed = new Set(updates.appliances);
+      updatedAppliances = appliances.map((a) => {
+        if (listed.has(a.id)) return a.roomId === id ? a : { ...a, roomId: id };
+        return a.roomId === id ? omit(a, 'roomId') : a;
+      });
+    }
+    await commitSpaces({ appliances: updatedAppliances, rooms: rooms.map((r) => (r.id === id ? next : r)) });
+    // A room changing floor changes what floor-scoped goals and challenges cover
+    if (updatedAppliances !== appliances || movesFloor) get().syncProgress();
+    if (updatedAppliances !== appliances) await get().checkAchievements();
   },
-  deleteRoom: async (id) => {
-    const updated = get().rooms.filter((r) => r.id !== id);
-    set({ rooms: updated });
-    await writeHomeData(STORAGE_KEYS.ROOMS, JSON.stringify(updated));
+  deleteRoom: async (id, moveToRoomId) => {
+    const { rooms, floors, appliances, reminders } = get();
+    const room = rooms.find((r) => r.id === id);
+    if (!room) return;
+    if (moveToRoomId && (moveToRoomId === id || !rooms.some((r) => r.id === moveToRoomId))) {
+      throw new Error('Choose another room to move the devices to.');
+    }
+    const updatedAppliances = appliances.map((a) => {
+      if (a.roomId !== id) return a;
+      return moveToRoomId ? { ...a, roomId: moveToRoomId } : omit(a, 'roomId');
+    });
+    await commitSpaces({ appliances: updatedAppliances, rooms: rooms.filter((r) => r.id !== id) });
+    if (reminders.some((reminder) => reminder.roomId === id)) {
+      const updatedReminders = reminders.map((reminder) => (reminder.roomId === id ? omit(reminder, 'roomId') : reminder));
+      set({ reminders: updatedReminders });
+      await writeJson(STORAGE_KEYS.REMINDERS, updatedReminders);
+    }
+    // Goals and challenges for this room now cover its floor (or the whole home)
+    const fallback: SpaceScope = room.floorId && floors.some((floor) => floor.id === room.floorId)
+      ? { kind: 'floor', floorId: room.floorId }
+      : HOME_SCOPE;
+    await rescopeTargets((scope) => scope.kind === 'room' && scope.roomId === id, fallback);
+    get().refreshDashboard();
   },
   assignApplianceToRoom: async (applianceId, roomId) => {
-    const updated = get().rooms.map((room) => {
-      const roomApplianceIds = room.appliances.filter(id => id !== applianceId);
-      if (room.id === roomId) return { ...room, appliances: [...roomApplianceIds, applianceId] };
-      return { ...room, appliances: roomApplianceIds };
+    const { appliances, rooms } = get();
+    if (!rooms.some((room) => room.id === roomId)) throw new Error('This room no longer exists.');
+    const appliance = appliances.find((a) => a.id === applianceId);
+    if (!appliance) throw new Error('That appliance was removed.');
+    await commitSpaces({
+      appliances: appliance.roomId === roomId ? appliances : appliances.map((a) => (a.id === applianceId ? { ...a, roomId } : a)),
     });
-    set({ rooms: updated });
-    await writeHomeData(STORAGE_KEYS.ROOMS, JSON.stringify(updated));
+    get().syncProgress();
     await get().checkAchievements();
   },
   unassignAppliance: async (applianceId) => {
-    const updated = get().rooms.map((room) => ({ ...room, appliances: room.appliances.filter((id) => id !== applianceId) }));
-    set({ rooms: updated });
-    await writeJson(STORAGE_KEYS.ROOMS, updated);
+    const { appliances } = get();
+    const appliance = appliances.find((a) => a.id === applianceId);
+    await commitSpaces({
+      appliances: appliance?.roomId !== undefined ? appliances.map((a) => (a.id === applianceId ? omit(a, 'roomId') : a)) : appliances,
+    });
+    get().syncProgress();
+  },
+  setApplianceRoom: async (applianceId, roomId) => {
+    if (roomId) await get().assignApplianceToRoom(applianceId, roomId);
+    else await get().unassignAppliance(applianceId);
+  },
+  addFloor: async (name) => {
+    const { floors } = get();
+    const cleaned = validateSpaceName(name, floors.map((floor) => floor.name), 'floor');
+    const floor: Floor = { id: uid('floor'), name: cleaned, order: nextOrder(floors), createdAt: new Date().toISOString() };
+    await commitSpaces({ floors: [...floors, floor] });
+    return floor.id;
+  },
+  updateFloor: async (id, updates) => {
+    const { floors } = get();
+    const floor = floors.find((f) => f.id === id);
+    if (!floor) throw new Error('This floor no longer exists.');
+    const name = updates.name !== undefined
+      ? validateSpaceName(updates.name, floors.filter((f) => f.id !== id).map((f) => f.name), 'floor')
+      : floor.name;
+    const order = typeof updates.order === 'number' && Number.isFinite(updates.order) ? updates.order : floor.order;
+    await commitSpaces({ floors: floors.map((f) => (f.id === id ? { ...f, name, order } : f)) });
+  },
+  deleteFloor: async (id) => {
+    const { floors, rooms } = get();
+    const floor = floors.find((f) => f.id === id);
+    if (!floor) return;
+    // Its rooms join the floorless ones; a clashing name gets the old floor's name added
+    // ("Bedroom (First floor)") so room names stay unique there
+    const taken = new Set(rooms.filter((room) => !room.floorId).map((room) => room.name.trim().toLowerCase()));
+    const suffix = floor.name.slice(0, 20).trim();
+    const freeName = (name: string): string => {
+      if (!taken.has(name.trim().toLowerCase())) return name;
+      for (let n = 1; n < 1000; n += 1) {
+        const tail = n === 1 ? ` (${suffix})` : ` (${suffix} ${n})`;
+        const candidate = `${name.slice(0, MAX_SPACE_NAME - tail.length).trimEnd()}${tail}`;
+        if (!taken.has(candidate.toLowerCase())) return candidate;
+      }
+      return name;
+    };
+    await commitSpaces({
+      floors: floors.filter((f) => f.id !== id),
+      rooms: rooms.map((room) => {
+        if (room.floorId !== id) return room;
+        const name = freeName(room.name);
+        taken.add(name.trim().toLowerCase());
+        return { ...omit(room, 'floorId'), name };
+      }),
+    });
+    await rescopeTargets((scope) => scope.kind === 'floor' && scope.floorId === id, HOME_SCOPE);
+    get().syncProgress();
+  },
+  moveRoomToFloor: async (roomId, floorId) => {
+    await get().updateRoom(roomId, { floorId });
+  },
+  reorderFloors: async (ids) => {
+    const { floors } = get();
+    const listed = ids.filter((id, index) => ids.indexOf(id) === index && floors.some((floor) => floor.id === id));
+    const rest = floors.filter((floor) => !listed.includes(floor.id)).sort((a, b) => a.order - b.order);
+    const position = new Map([...listed, ...rest.map((floor) => floor.id)].map((id, index) => [id, index]));
+    await commitSpaces({ floors: floors.map((floor) => ({ ...floor, order: position.get(floor.id)! })) });
+  },
+  setInsightScope: (scope) => {
+    set({ insightScope: normalizeScope(scope, get().rooms, get().floors) });
   },
 
   // ─── Shared goals ───────────────────────────────────────────────
@@ -1348,9 +1750,12 @@ export const useEnergyStore = create<EnergyStore>((set, get) => {
     if (!challengeData.title?.trim()) throw new Error('Give the challenge a name.');
     if (!Number.isFinite(challengeData.target) || challengeData.target <= 0) throw new Error('Enter a target greater than zero.');
     if (!Number.isFinite(challengeData.duration) || challengeData.duration < 1) throw new Error('A challenge lasts at least one day.');
-    const { usageRecords, appliances } = get();
+    // Only energy/cost challenges can cover a room or floor
+    const scope = challengeData.type === 'energy' || challengeData.type === 'cost' ? cleanScope(challengeData.scope) : undefined;
+    const { records: usageRecords, appliances } = scopeResolver()(scope);
     const newChallenge: Challenge = {
-      ...challengeData,
+      ...omit(challengeData, 'scope'),
+      ...(scope ? { scope } : {}),
       title: challengeData.title.trim(),
       id: uid('challenge'),
       currentProgress: 0,

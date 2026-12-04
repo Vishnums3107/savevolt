@@ -8,15 +8,47 @@ import { mockSmartPlugSession } from '../services/hardware/MockSmartPlugService'
 import { shellyLocalSession } from '../services/hardware/ShellyLocalService';
 import { DeviceStatus, HardwareDiscovery, IHardwareService } from '../services/hardware/IHardwareService';
 import ManagementPage, { ManagementButton, ManagementCard, ManagementInput, useManagementStyles } from '../components/ManagementPage';
+import { Appliance, Floor, HardwareLink, Room } from '../types';
+import { floorOfRoom, roomOf, sortRooms, UNASSIGNED } from '../utils/spaces';
 
+/** A plug reading is written to its appliance at most this often (it counts as measured for 15 min). */
+const READING_WRITE_INTERVAL_MS = 60_000;
+
+/** Room heading: the floor is added when the home has floors, since names are only unique per floor. */
+const roomTitle = (room: Room, floors: Floor[]) => {
+  const floor = floorOfRoom(room, floors);
+  return floor ? `${room.name} (${floor.name})` : room.name;
+};
+
+interface ApplianceGroup {
+  key: string;
+  /** Absent when the home has no rooms: one plain list, as before rooms existed. */
+  title?: string;
+  items: Appliance[];
+}
+
+/** Appliances grouped by room (rooms in floor order, then "No room"); one ungrouped list without rooms. */
+export const groupAppliancesByRoom = (appliances: Appliance[], rooms: Room[], floors: Floor[]): ApplianceGroup[] => {
+  if (rooms.length === 0) return [{ key: 'all', items: appliances }];
+  const groups: ApplianceGroup[] = sortRooms(rooms, floors)
+    .map((room) => ({ key: `room-${room.id}`, title: roomTitle(room, floors), items: appliances.filter((item) => item.roomId === room.id) }))
+    .filter((group) => group.items.length > 0);
+  const loose = appliances.filter((item) => !roomOf(item, rooms));
+  if (loose.length > 0) groups.push({ key: UNASSIGNED, title: 'No room', items: loose });
+  return groups;
+};
+
+/** Basis of a room's live draw: all from fresh plug readings, none, or a mix. */
 export default function SmartHomeScreen() {
   const { activeHouseholdId, isSwitchingHousehold } = useEnergy('activeHouseholdId', 'isSwitchingHousehold');
   return <SmartHomeControls key={activeHouseholdId} householdId={activeHouseholdId} blocked={isSwitchingHousehold} />;
 }
 
 function SmartHomeControls({ householdId, blocked }: { householdId: string; blocked: boolean }) {
-  const { appliances, updateAppliance } = useEnergy('appliances', 'updateAppliance');
+  const { appliances, updateAppliance, setMeasuredWatts } = useEnergy(
+    'appliances', 'updateAppliance', 'setMeasuredWatts');
   const [providerMode, setProviderMode] = useState<'virtual' | 'shelly' | 'home-assistant'>('virtual');
+  const provider: HardwareLink['provider'] = providerMode;
   const [shellyHost, setShellyHost] = useState('');
 
   const haService = useMemo(() => getHomeAssistantSession(householdId), [householdId]);
@@ -41,8 +73,11 @@ function SmartHomeControls({ householdId, blocked }: { householdId: string; bloc
   const mounted = useRef(true);
   const working = useRef(false);
   const statusRequest = useRef(0);
+  const readingWrittenAt = useRef<Record<string, number>>({});
   const selectedAppliance = appliances.find(item => item.id === applianceId);
 
+  // Live draw per room: fresh plug readings are measured, other switched-on devices are estimates.
+  // Recomputed on every render (each status poll re-renders), so stale readings drop out.
   useEffect(() => {
     mounted.current = true;
     return () => { mounted.current = false; };
@@ -84,6 +119,25 @@ function SmartHomeControls({ householdId, blocked }: { householdId: string; bloc
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [connected, focused]);
 
+  /**
+   * Stores a live reading on the appliance paired with this plug, so its room's live watts count it
+   * as measured. Throttled; nothing is written for an unpaired plug or an unavailable reading.
+   */
+  const recordReading = (result: DeviceStatus) => {
+    const state = useEnergyStore.getState();
+    if (state.activeHouseholdId !== householdId || !result.isOnline) return;
+    const watts = result.isOn ? result.currentPowerWatts : 0;
+    if (watts === null || !Number.isFinite(watts)) return;
+    const paired = state.appliances.find(item => item.hardwareLink?.provider === provider && item.hardwareLink.deviceId === deviceId);
+    if (!paired) return;
+    const now = Date.now();
+    if (now - (readingWrittenAt.current[paired.id] ?? 0) < READING_WRITE_INTERVAL_MS) return;
+    readingWrittenAt.current[paired.id] = now;
+    setMeasuredWatts(paired.id, watts).catch(error => console.warn('Could not store the plug reading.', error));
+  };
+  const recordReadingRef = useRef(recordReading);
+  recordReadingRef.current = recordReading;
+
   useEffect(() => {
     setStatus(null);
     if (!connected || !focused || !deviceId) return;
@@ -93,7 +147,11 @@ function SmartHomeControls({ householdId, blocked }: { householdId: string; bloc
       const request = ++statusRequest.current;
       try {
         const result = await activeService.getStatus(deviceId, sensorId || undefined);
-        if (!cancelled && request === statusRequest.current) { setStatus(result); setMessage(''); }
+        if (!cancelled && request === statusRequest.current) {
+          setStatus(result);
+          setMessage('');
+          recordReadingRef.current(result);
+        }
       } catch (error) {
         if (!cancelled && request === statusRequest.current) {
           setStatus(null);

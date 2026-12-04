@@ -5,8 +5,12 @@ import ManagementPage, { ManagementButton, ManagementCard, ManagementInput, useM
 
 export default function HouseholdsScreen() {
   const { households, activeHouseholdId, isSwitchingHousehold, createHousehold, switchHousehold,
-    renameHousehold, deleteHousehold } = useEnergy('households', 'activeHouseholdId', 'isSwitchingHousehold',
-    'createHousehold', 'switchHousehold', 'renameHousehold', 'deleteHousehold');
+    renameHousehold, deleteHousehold, rooms, floors } = useEnergy('households', 'activeHouseholdId', 'isSwitchingHousehold',
+    'createHousehold', 'switchHousehold', 'renameHousehold', 'deleteHousehold', 'rooms', 'floors');
+  // Only the open home's rooms are loaded, so counts are shown for it alone
+  const layout = rooms.length === 0 && floors.length === 0
+    ? 'No rooms set up yet'
+    : `${rooms.length} ${rooms.length === 1 ? 'room' : 'rooms'} · ${floors.length} ${floors.length === 1 ? 'floor' : 'floors'}`;
   const s = useManagementStyles();
   const [name, setName] = useState('');
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -40,6 +44,7 @@ export default function HouseholdsScreen() {
       return <ManagementCard key={home.id}>
         <Text style={s.heading}>{home.name}</Text>
         {active && <Text style={s.notice}>Current home</Text>}
+        {active && !isSwitchingHousehold && <Text style={s.text}>{layout}</Text>}
         <View style={s.row}>
           <ManagementButton label={`Switch to ${home.name}`} disabled={active || isSwitchingHousehold} onPress={() => run(() => switchHousehold(home.id))} />
           <ManagementButton label={`Rename ${home.name}`} disabled={isSwitchingHousehold} onPress={() => { setEditingId(home.id); setName(home.name); }} />

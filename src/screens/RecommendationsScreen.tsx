@@ -1,4 +1,4 @@
-import React, { memo, useState, useEffect, useCallback, useMemo } from 'react';
+import React, { memo, useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   View,
   Text,
@@ -18,6 +18,10 @@ import { SkeletonCard } from '../components/Skeleton';
 import AIRecommendationEngine, { AIRecommendation, AppliedAction } from '../services/AIRecommendationEngine';
 import { formatEnergy, formatCost } from '../utils/energy';
 import { getGeminiRecommendationSummary } from '../services/GeminiService';
+import ScopePicker from '../components/ScopePicker';
+import { Pill } from '../components/ui';
+import { HOME_SCOPE, normalizeScope, scopeLabel } from '../utils/spaces';
+import { inTipScope, tipRoom } from '../utils/tipsScope';
 
 const FILTERS = [
   { key: 'all', label: 'All' },
@@ -52,13 +56,16 @@ type Styles = ReturnType<typeof createStyles>;
 interface RecommendationCardProps {
   rec: AIRecommendation;
   currency: string;
+  /** Current name of the target appliance's room (absent when it has none). */
+  roomName?: string;
+  roomIcon?: string;
   s: Styles;
   colors: ThemeColors;
   onDismiss: (rec: AIRecommendation) => void;
   onApply?: (rec: AIRecommendation) => void;
 }
 
-function RecommendationCard({ rec, currency, s, colors, onDismiss, onApply }: RecommendationCardProps) {
+function RecommendationCard({ rec, currency, roomName, roomIcon, s, colors, onDismiss, onApply }: RecommendationCardProps) {
   const energySaved = `${formatEnergy(rec.potentialSavings)}/mo`;
   const costSaved = `${formatCost(rec.potentialCostSavings, currency)}/mo`;
   const confidence = `${(rec.confidence * 100).toFixed(0)}%`;
@@ -80,6 +87,12 @@ function RecommendationCard({ rec, currency, s, colors, onDismiss, onApply }: Re
           </View>
         </View>
       </View>
+
+      {roomName ? (
+        <View style={s.roomPill} accessible accessibilityLabel={`Room: ${roomName}`}>
+          <Pill label={roomName} icon={roomIcon || 'door'} tone="info" />
+        </View>
+      ) : null}
 
       <Text style={s.recDescription}>{rec.description}</Text>
 
@@ -133,7 +146,9 @@ function RecommendationCard({ rec, currency, s, colors, onDismiss, onApply }: Re
 const MemoRecommendationCard = memo(RecommendationCard);
 
 const RecommendationsScreen = () => {
-  const { appliances, usageRecords, settings } = useEnergy('appliances', 'usageRecords', 'settings');
+  const { appliances, usageRecords, settings, rooms, floors, insightScope, setInsightScope } = useEnergy(
+    'appliances', 'usageRecords', 'settings', 'rooms', 'floors', 'insightScope', 'setInsightScope',
+  );
   const { colors } = useTheme();
   const s = useThemedStyles(createStyles);
   const navigation = useNavigation<NavigationProp<ParamListBase>>();
@@ -145,6 +160,12 @@ const RecommendationsScreen = () => {
   const [refreshCount, setRefreshCount] = useState(0);
   const [appliedHistory, setAppliedHistory] = useState<AppliedAction[]>([]);
   const { electricityRate, currency, geminiApiKey, weatherLocation } = settings;
+  // Rooms name and tag recommendations. Read through a ref so renaming a room does not re-run
+  // the analysis (and the Gemini call); moving a device changes `appliances`, which does.
+  const roomsRef = useRef(rooms);
+  roomsRef.current = rooms;
+  const scope = normalizeScope(insightScope, rooms, floors);
+  const isWholeHome = scope.kind === 'home';
 
   // refreshCount re-runs the analysis when the user taps Refresh
   useEffect(() => {
@@ -158,6 +179,7 @@ const RecommendationsScreen = () => {
         usageRecords,
         electricityRate,
         currency,
+        roomsRef.current,
       );
       if (cancelled) return;
       setRecommendations(AIRecommendationEngine.getRecommendations());
@@ -203,21 +225,27 @@ const RecommendationsScreen = () => {
     };
   }, [appliances, usageRecords, electricityRate, currency, geminiApiKey, weatherLocation, refreshCount]);
 
+  // The shared scope first (Whole home keeps everything), then the category filter
+  const scopedRecommendations = useMemo(
+    () => (isWholeHome ? recommendations : recommendations.filter((rec) => inTipScope(rec.targetRoomId, scope, rooms))),
+    [recommendations, isWholeHome, scope, rooms],
+  );
+
   const filteredRecommendations = useMemo(() => {
-    if (filter === 'all') return recommendations;
-    if (filter === 'high') return recommendations.filter((rec) => rec.priority === 'high');
-    return recommendations.filter((rec) => rec.category === filter);
-  }, [recommendations, filter]);
+    if (filter === 'all') return scopedRecommendations;
+    if (filter === 'high') return scopedRecommendations.filter((rec) => rec.priority === 'high');
+    return scopedRecommendations.filter((rec) => rec.category === filter);
+  }, [scopedRecommendations, filter]);
 
   const savings = useMemo(
-    () => recommendations.reduce(
+    () => scopedRecommendations.reduce(
       (total, rec) => ({
         energy: total.energy + rec.potentialSavings,
         cost: total.cost + rec.potentialCostSavings,
       }),
       { energy: 0, cost: 0 },
     ),
-    [recommendations],
+    [scopedRecommendations],
   );
 
   const handleApply = useCallback(async (rec: AIRecommendation) => {
@@ -272,6 +300,11 @@ const RecommendationsScreen = () => {
   }, [navigation]);
 
   const showAllRecommendations = useCallback(() => setFilter('all'), []);
+  const showWholeHome = useCallback(() => setInsightScope(HOME_SCOPE), [setInsightScope]);
+  const openRooms = useCallback(() => {
+    navigation.navigate('Track', { screen: 'Rooms', initial: false });
+  }, [navigation]);
+  const placeName = scopeLabel(scope, rooms, floors);
 
   const renderEmptyState = () => {
     if (appliances.length === 0) {
@@ -291,7 +324,7 @@ const RecommendationsScreen = () => {
       );
     }
 
-    if (filter !== 'all' && recommendations.length > 0) {
+    if (filter !== 'all' && scopedRecommendations.length > 0) {
       const filterLabel = FILTERS.find((item) => item.key === filter)?.label ?? '';
       return (
         <EmptyState
@@ -300,6 +333,19 @@ const RecommendationsScreen = () => {
           title={`No ${filterLabel} Recommendations`}
           body="Nothing matches this filter right now. Switch back to All to see every recommendation."
           primaryAction={{ label: 'Show all recommendations', onPress: showAllRecommendations }}
+          style={s.emptyCard}
+        />
+      );
+    }
+
+    if (!isWholeHome && recommendations.length > 0) {
+      return (
+        <EmptyState
+          variant="inline"
+          icon="🚪"
+          title={`Nothing for ${placeName} yet`}
+          body="None of the current recommendations is about a device here. Home-wide advice is under Whole home."
+          primaryAction={{ label: 'Show whole home', onPress: showWholeHome }}
           style={s.emptyCard}
         />
       );
@@ -342,7 +388,9 @@ const RecommendationsScreen = () => {
 
           {/* Savings Summary */}
           <View style={s.savingsCard}>
-            <Text style={s.savingsTitle} accessibilityRole="header">Potential Monthly Savings</Text>
+            <Text style={s.savingsTitle} accessibilityRole="header">
+              {isWholeHome ? 'Potential Monthly Savings' : `Potential Monthly Savings · ${placeName}`}
+            </Text>
             <View style={s.savingsRow}>
               <View style={s.savingItem} accessible accessibilityLabel={`Energy: ${formatEnergy(savings.energy)}`}>
                 <Text style={s.savingValue}>{formatEnergy(savings.energy)}</Text>
@@ -383,6 +431,14 @@ const RecommendationsScreen = () => {
             </View>
           ) : null}
 
+          {/* Where: the shared scope (hidden for homes without rooms) */}
+          <ScopePicker bound style={s.scopeRow} contentStyle={s.scopeContent} />
+          {!isWholeHome ? (
+            <Text style={s.scopeNote}>
+              Showing advice about devices in {placeName}. Home-wide advice stays under Whole home.
+            </Text>
+          ) : null}
+
           {/* Filter */}
           <ScrollView
             horizontal
@@ -415,12 +471,26 @@ const RecommendationsScreen = () => {
                 key={rec.id}
                 rec={rec}
                 currency={currency}
+                roomName={tipRoom(rec.targetRoomId, rooms)?.name}
+                roomIcon={tipRoom(rec.targetRoomId, rooms)?.icon}
                 s={s}
                 colors={colors}
                 onDismiss={handleDismiss}
                 onApply={handleApply}
               />
             ))}
+
+          {/* A gentle way in for homes that have not set up rooms */}
+          {rooms.length === 0 && appliances.length > 0 ? (
+            <AccessibleTouchable
+              label="Set up rooms"
+              hint="Opens Rooms, where you can group devices to see advice room by room"
+              style={s.roomsLink}
+              onPress={openRooms}
+            >
+              <Text style={s.roomsLinkText}>Group devices by room to see advice room by room</Text>
+            </AccessibleTouchable>
+          ) : null}
 
           {/* Refresh */}
           <AccessibleTouchable
@@ -578,6 +648,31 @@ const createStyles = (c: ThemeColors) => {
     },
     filterRow: {
       marginBottom: Spacing.lg,
+    },
+    scopeRow: {
+      marginBottom: Spacing.md,
+    },
+    scopeContent: {
+      paddingHorizontal: 0,
+    },
+    scopeNote: {
+      ...Typography.bodySmall,
+      color: c.textMuted,
+      marginTop: -Spacing.xs,
+      marginBottom: Spacing.md,
+    },
+    roomPill: {
+      flexDirection: 'row',
+      marginBottom: Spacing.sm,
+    },
+    roomsLink: {
+      alignItems: 'center',
+      paddingVertical: Spacing.sm,
+      marginBottom: Spacing.xs,
+    },
+    roomsLinkText: {
+      ...Typography.labelSmall,
+      color: c.primaryText,
     },
     filterChip: {
       backgroundColor: c.card,

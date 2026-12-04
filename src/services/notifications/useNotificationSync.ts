@@ -1,11 +1,11 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import { AppState } from 'react-native';
 import { create } from 'zustand';
 import { useEnergy } from '../../context/EnergyContext';
 import { useEnergyStore } from '../../store/energyStore';
 import NotificationService from '../NotificationService';
 import { dispatchEnergyNotifications } from './NotificationHelper';
-import { ReminderSyncStatus, syncReminderNotifications } from './reminderScheduler';
+import { reminderRoomSignature, ReminderSyncStatus, syncReminderNotifications } from './reminderScheduler';
 
 /** Delay before evaluating alerts so a burst of dashboard updates is evaluated once. */
 const ALERT_DEBOUNCE_MS = 1500;
@@ -23,9 +23,9 @@ export const useNotificationStatus = create<NotificationStatusState>(() => ({
 }));
 
 const runReminderSync = async () => {
-  const { reminders, settings } = useEnergyStore.getState();
+  const { reminders, settings, rooms } = useEnergyStore.getState();
   await NotificationService.initialize();
-  const result = await syncReminderNotifications(reminders, settings.notificationsEnabled);
+  const result = await syncReminderNotifications(reminders, settings.notificationsEnabled, new Date(), rooms);
   useNotificationStatus.setState({
     reminderStatus: result.status,
     scheduledReminders: result.scheduled,
@@ -35,14 +35,16 @@ const runReminderSync = async () => {
 /**
  * Keeps device notifications in step with app data. Mount once, inside the providers.
  *  - mirrors the Notifications setting and asks for OS permission when it is on
- *  - schedules reminders whenever they or the setting change, and again when the app returns
- *    to the foreground (the user may have granted exact-alarm access in system settings)
+ *  - schedules reminders whenever they, the setting or the name of a room they target change,
+ *    and again when the app returns to the foreground (the user may have granted exact-alarm
+ *    access in system settings)
  *  - sends energy alerts (deduplicated per day) and announces newly earned badges
  */
 export const useNotificationSync = () => {
-  const { isLoading, reminders, dashboardData, streak, badges, appliances, settings, activeHouseholdId } = useEnergy(
+  const { isLoading, reminders, rooms, dashboardData, streak, badges, appliances, settings, activeHouseholdId } = useEnergy(
     'isLoading',
     'reminders',
+    'rooms',
     'dashboardData',
     'streak',
     'badges',
@@ -51,6 +53,8 @@ export const useNotificationSync = () => {
     'activeHouseholdId',
   );
   const enabled = settings.notificationsEnabled;
+  // Room reminders name their room, so a rename must reschedule them (other room edits must not)
+  const roomSignature = useMemo(() => reminderRoomSignature(reminders, rooms), [reminders, rooms]);
 
   // Setting + permission
   useEffect(() => {
@@ -67,7 +71,7 @@ export const useNotificationSync = () => {
   useEffect(() => {
     if (isLoading) return;
     runReminderSync().catch((error) => console.warn('Reminder sync failed.', error));
-  }, [isLoading, reminders, enabled]);
+  }, [isLoading, reminders, roomSignature, enabled]);
 
   useEffect(() => {
     const subscription = AppState.addEventListener('change', (state) => {
@@ -84,8 +88,13 @@ export const useNotificationSync = () => {
     const timeout = setTimeout(() => {
       NotificationService.initialize()
         .then(() => {
-          if (useEnergyStore.getState().activeHouseholdId !== activeHouseholdId) return;
-          return dispatchEnergyNotifications(appliances, dashboardData, streak, settings, activeHouseholdId);
+          const state = useEnergyStore.getState();
+          if (state.activeHouseholdId !== activeHouseholdId) return;
+          return dispatchEnergyNotifications(appliances, dashboardData, streak, settings, activeHouseholdId, {
+            usageRecords: state.usageRecords,
+            rooms: state.rooms,
+            floors: state.floors,
+          });
         })
         .catch((error) => console.warn('Energy alerts failed.', error));
     }, ALERT_DEBOUNCE_MS);

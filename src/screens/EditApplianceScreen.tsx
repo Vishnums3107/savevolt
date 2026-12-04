@@ -9,6 +9,7 @@ import { useTheme, useThemedStyles, ThemeColors } from '../context/ThemeContext'
 import AccessibleTouchable from '../components/AccessibleTouchable';
 import EmptyState from '../components/EmptyState';
 import FocusAwareStatusBar from '../components/FocusAwareStatusBar';
+import RoomPicker from '../components/RoomPicker';
 import { ApplianceCategory } from '../types';
 import { validateAppliance } from '../utils/energy';
 import { Typography, Spacing, Radius, Shadows } from '../theme';
@@ -22,7 +23,7 @@ const CATEGORIES = Object.values(ApplianceCategory);
 
 const EditApplianceScreen = ({ route, navigation }: any) => {
   const { applianceId } = route.params;
-  const { appliances, updateAppliance, deleteAppliance } = useEnergy('appliances', 'updateAppliance', 'deleteAppliance');
+  const { appliances, rooms, updateAppliance, deleteAppliance } = useEnergy('appliances', 'rooms', 'updateAppliance', 'deleteAppliance');
   const { colors, isDark } = useTheme();
   const s = useThemedStyles(createStyles);
   const appliance = useMemo(() => appliances.find((a) => a.id === applianceId), [appliances, applianceId]);
@@ -32,6 +33,7 @@ const EditApplianceScreen = ({ route, navigation }: any) => {
   const [hoursPerDay, setHoursPerDay] = useState('');
   const [quantity, setQuantity] = useState('1');
   const [category, setCategory] = useState<ApplianceCategory>(ApplianceCategory.OTHER);
+  const [roomId, setRoomId] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   // Set on delete: the screen keeps rendering the form while it animates away instead of "not found"
   const [deletedName, setDeletedName] = useState<string | null>(null);
@@ -43,6 +45,7 @@ const EditApplianceScreen = ({ route, navigation }: any) => {
       setHoursPerDay(appliance.hoursPerDay.toString());
       setQuantity(appliance.quantity.toString());
       setCategory(appliance.category);
+      setRoomId(appliance.roomId ?? null);
     }
   }, [appliance]);
 
@@ -63,6 +66,8 @@ const EditApplianceScreen = ({ route, navigation }: any) => {
 
   const keyboardAppearance = isDark ? 'dark' : 'light';
   const title = appliance?.name ?? deletedName;
+  // A room deleted meanwhile counts as no room
+  const room = roomId ? rooms.find((r) => r.id === roomId) : undefined;
 
   const handleSave = async () => {
     if (!appliance) return;
@@ -75,7 +80,9 @@ const EditApplianceScreen = ({ route, navigation }: any) => {
     if (errors.length > 0) { Alert.alert('Validation Error', errors.join('\n')); return; }
     setIsSubmitting(true);
     try {
-      await updateAppliance(applianceId, data);
+      // Only send the room when it changed, so saving other details never re-files the device
+      const nextRoomId = room?.id;
+      await updateAppliance(applianceId, nextRoomId !== appliance.roomId ? { ...data, roomId: nextRoomId } : data);
       Alert.alert('Updated!', `${data.name} has been updated.`, [
         { text: 'OK', onPress: () => navigation.goBack() },
       ]);
@@ -165,6 +172,10 @@ const EditApplianceScreen = ({ route, navigation }: any) => {
               );
             })}
           </View>
+
+          <View style={s.roomField}>
+            <RoomPicker value={room?.id ?? null} onChange={setRoomId} label="Room (optional)" />
+          </View>
         </View>
 
         {/* Save */}
@@ -231,6 +242,7 @@ const createStyles = (c: ThemeColors) => {
     catIcon: { fontSize: 16, marginRight: 6 },
     catLabel: { ...Typography.labelSmall, color: c.textSecondary },
     catLabelActive: { color: c.primaryText },
+    roomField: { marginTop: 20 },
 
     submitBtn: {
       borderRadius: Radius.md, paddingVertical: 16, alignItems: 'center',

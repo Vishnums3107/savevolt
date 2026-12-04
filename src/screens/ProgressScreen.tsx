@@ -1,4 +1,4 @@
-import React, { useCallback, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   View, Text, StyleSheet, ScrollView, Modal, TextInput, Alert,
 } from 'react-native';
@@ -8,10 +8,16 @@ import { useTheme, useThemedStyles, ThemeColors } from '../context/ThemeContext'
 import AccessibleTouchable from '../components/AccessibleTouchable';
 import EmptyState from '../components/EmptyState';
 import FocusAwareStatusBar from '../components/FocusAwareStatusBar';
+import ScopePicker from '../components/ScopePicker';
+import BasisPill, { Basis } from '../components/BasisPill';
+import GoalScopePill from '../components/GoalScopePill';
 import { format, addDays } from 'date-fns';
 import { formatCO2, formatCost, formatEnergy } from '../utils/energy';
 import { Typography, Spacing, Radius, Shadows } from '../theme';
 import { levelFor, LEVELS } from '../utils/gamification';
+import { dayKey, daysBetweenKeys, periodLastDay, toDayKey } from '../utils/analytics';
+import { HOME_SCOPE, normalizeScope, roomProfile, scopeLabel } from '../utils/spaces';
+import { Room, SpaceScope, UserGoal } from '../types';
 
 type GoalType = 'consumption' | 'cost' | 'co2';
 type GoalLevelTier = 1 | 2 | 3;
@@ -31,53 +37,106 @@ const GOAL_TIERS: { tier: GoalLevelTier; label: string; reductionPct: number; xp
   { tier: 3, label: 'L3: Hero (-30%)', reductionPct: 30, xp: 100 },
 ];
 
-const ProgressScreen = () => {
-  const { streak, badges, goals, dashboardData, addGoal, deleteGoal, settings, points, awardPoints } = useEnergy(
+/** Whether a goal shows under the chosen filter: a floor also lists the goals of its rooms. */
+const goalMatchesFilter = (goalScope: SpaceScope | undefined, filter: SpaceScope, rooms: Room[]): boolean => {
+  if (filter.kind === 'home') return true;
+  if (!goalScope || goalScope.kind === 'home') return false;
+  if (filter.kind === 'room') return goalScope.kind === 'room' && goalScope.roomId === filter.roomId;
+  if (goalScope.kind === 'floor') return goalScope.floorId === filter.floorId;
+  return rooms.find((room) => room.id === goalScope.roomId)?.floorId === filter.floorId;
+};
+
+/** "Measured N of M days" for the days of the goal period so far (logged, metered or plug days). */
+const measuredDays = (goal: UserGoal, today: string): { text: string; basis: Basis } | null => {
+  if (typeof goal.loggedDays !== 'number') return null;
+  const start = toDayKey(goal.createdAt);
+  const end = periodLastDay(goal.createdAt, goal.deadline);
+  const elapsed = daysBetweenKeys(start, today < end ? today : end) + 1;
+  if (elapsed < 1) return null;
+  const measured = Math.min(goal.loggedDays, elapsed);
+  const dayWord = elapsed === 1 ? 'day' : 'days';
+  if (measured === elapsed) return { text: `Measured all ${elapsed} ${dayWord}`, basis: 'logged' };
+  return {
+    text: `Measured ${measured} of ${elapsed} ${dayWord}, the rest estimated`,
+    basis: measured > 0 ? 'mixed' : 'estimate',
+  };
+};
+
+interface ProgressScreenProps {
+  navigation?: { setParams?: (params: Record<string, unknown>) => void };
+  route?: { params?: { scope?: SpaceScope; create?: boolean } };
+}
+
+const ProgressScreen = ({ navigation, route }: ProgressScreenProps) => {
+  const {
+    streak, badges, goals, dashboardData, addGoal, updateGoal, deleteGoal, settings, points, awardPoints,
+    appliances, rooms, floors, insightScope, setInsightScope,
+  } = useEnergy(
     'streak',
     'badges',
     'goals',
     'dashboardData',
     'addGoal',
+    'updateGoal',
     'deleteGoal',
     'settings',
     'points',
     'awardPoints',
+    'appliances',
+    'rooms',
+    'floors',
+    'insightScope',
+    'setInsightScope',
   );
   const { colors, isDark } = useTheme();
   const s = useThemedStyles(createStyles);
   const [showGoalModal, setShowGoalModal] = useState(false);
+  // Set while the form edits an existing goal (target and scope only)
+  const [editingGoalId, setEditingGoalId] = useState<string | null>(null);
   const [goalType, setGoalType] = useState<GoalType>('consumption');
   const [goalTarget, setGoalTarget] = useState('');
   const [goalDays, setGoalDays] = useState('30');
+  const [goalScope, setGoalScope] = useState<SpaceScope>(HOME_SCOPE);
   const [selectedTier, setSelectedTier] = useState<GoalLevelTier>(1);
   const currency = settings.currency;
+  const hasSpaces = rooms.length > 0 || floors.length > 0;
+  const filterScope = normalizeScope(insightScope, rooms, floors);
+  const filterLabel = scopeLabel(filterScope, rooms, floors);
 
   const totalPoints = typeof points === 'number' ? points : (points?.total || 0);
   const userLevel = useMemo(() => levelFor(totalPoints), [totalPoints]);
   const ctaGradient = useMemo(() => [colors.primary, colors.primaryDark], [colors]);
 
-  const goalItems = useMemo(() => goals.map((goal) => {
-    const pct = goal.target > 0 ? (goal.currentValue / goal.target) * 100 : 0;
-    const formatValue = (v: number) => goal.type === 'consumption'
-      ? formatEnergy(v)
-      : goal.type === 'cost'
-        ? formatCost(v, currency)
-        : formatCO2(v);
-    const meta = GOAL_TYPE_META[goal.type];
-    const value = formatValue(goal.currentValue);
-    const targetValue = formatValue(goal.target);
-    const due = format(new Date(goal.deadline), 'MMM dd');
-    return {
-      goal,
-      meta,
-      pct,
-      value,
-      targetValue,
-      due,
-      summaryLabel: `${meta.spoken} goal${goal.isAchieved ? ', achieved' : ''}. Monthly limit: ${targetValue}`,
-      footerLabel: `${value} used, due ${due}`,
-    };
-  }), [goals, currency]);
+  const goalItems = useMemo(() => {
+    const today = dayKey(new Date());
+    return goals
+      .filter((goal) => goalMatchesFilter(goal.scope, filterScope, rooms))
+      .map((goal) => {
+        const pct = goal.target > 0 ? (goal.currentValue / goal.target) * 100 : 0;
+        const formatValue = (v: number) => goal.type === 'consumption'
+          ? formatEnergy(v)
+          : goal.type === 'cost'
+            ? formatCost(v, currency)
+            : formatCO2(v);
+        const meta = GOAL_TYPE_META[goal.type];
+        const value = formatValue(goal.currentValue);
+        const targetValue = formatValue(goal.target);
+        const due = format(new Date(goal.deadline), 'MMM dd');
+        const appliesTo = hasSpaces ? ` for ${scopeLabel(goal.scope, rooms, floors)}` : '';
+        const measured = measuredDays(goal, today);
+        return {
+          goal,
+          meta,
+          pct,
+          value,
+          targetValue,
+          due,
+          measured,
+          summaryLabel: `${meta.spoken} goal${appliesTo}${goal.isAchieved ? ', achieved' : ''}. Monthly limit: ${targetValue}`,
+          footerLabel: `${value} used, due ${due}`,
+        };
+      });
+  }, [goals, currency, filterScope, rooms, floors, hasSpaces]);
 
   const statRows = useMemo(() => (dashboardData ? [
     { icon: '⚡', l: 'Total Energy', v: `${dashboardData.totalEnergyConsumed.toFixed(2)} kWh` },
@@ -86,24 +145,81 @@ const ProgressScreen = () => {
     { icon: '🌳', l: 'Trees Equivalent', v: `${dashboardData.treesEquivalent.toFixed(1)}` },
   ] : []), [dashboardData, currency]);
 
-  const getTierTarget = useCallback((tier: GoalLevelTier) => {
-    if (!dashboardData) return goalType === 'cost' ? 25 : 50;
-    const current = goalType === 'consumption'
-      ? dashboardData.totalEnergyConsumed
-      : goalType === 'cost'
-        ? dashboardData.totalCost
-        : dashboardData.totalCO2Saved;
+  /**
+   * Usual month for a scope: the dashboard totals for the whole home, the profile estimate for a
+   * room or floor (null when that space has no row yet).
+   */
+  const usualMonth = useCallback((scope: SpaceScope, type: GoalType): number | null => {
+    if (scope.kind === 'home') {
+      if (!dashboardData) return null;
+      return type === 'consumption'
+        ? dashboardData.totalEnergyConsumed
+        : type === 'cost' ? dashboardData.totalCost : dashboardData.totalCO2Saved;
+    }
+    const profile = roomProfile(appliances, rooms, floors, settings);
+    const row = scope.kind === 'room'
+      ? profile.rooms.find((room) => room.id === scope.roomId)
+      : profile.floors.find((floor) => floor.id === scope.floorId);
+    if (!row) return null;
+    return type === 'consumption' ? row.monthlyKwh : type === 'cost' ? row.monthlyCost : row.monthlyCo2;
+  }, [dashboardData, appliances, rooms, floors, settings]);
+
+  const getTierTarget = useCallback((tier: GoalLevelTier, scope: SpaceScope = HOME_SCOPE) => {
+    const current = usualMonth(scope, goalType);
+    if (current === null) return scope.kind === 'home' ? (goalType === 'cost' ? 25 : 50) : null;
+    // A room with nothing running has no usual month to cut from: let the user type a limit
+    if (scope.kind !== 'home' && current <= 0) return null;
     const factor = tier === 1 ? 0.9 : tier === 2 ? 0.8 : 0.7;
     return Math.max(0.1, current * factor);
-  }, [dashboardData, goalType]);
+  }, [usualMonth, goalType]);
 
-  const openGoalModal = useCallback(() => {
+  const tierTargetText = useCallback((tier: GoalLevelTier, scope: SpaceScope) => {
+    const targetVal = getTierTarget(tier, scope);
+    return targetVal === null ? '' : targetVal.toFixed(1);
+  }, [getTierTarget]);
+
+  /** Opens the create form; the goal covers `scope`, else the scope the screen is filtered to. */
+  const openGoalModal = useCallback((scope?: SpaceScope) => {
+    const next = normalizeScope(scope ?? insightScope, rooms, floors);
+    setEditingGoalId(null);
+    setGoalScope(next);
+    setGoalTarget(tierTargetText(selectedTier, next));
     setShowGoalModal(true);
-    const targetVal = getTierTarget(selectedTier);
-    setGoalTarget(targetVal.toFixed(1));
-  }, [getTierTarget, selectedTier]);
+  }, [insightScope, rooms, floors, tierTargetText, selectedTier]);
 
-  const closeGoalModal = useCallback(() => setShowGoalModal(false), []);
+  const openEditGoal = useCallback((goal: UserGoal) => {
+    setEditingGoalId(goal.id);
+    setGoalType(goal.type);
+    setGoalScope(normalizeScope(goal.scope, rooms, floors));
+    setGoalTarget(String(goal.target));
+    setShowGoalModal(true);
+  }, [rooms, floors]);
+
+  const closeGoalModal = useCallback(() => {
+    setShowGoalModal(false);
+    setEditingGoalId(null);
+  }, []);
+
+  // "Set a room goal" (RoomDetail/FloorDetail) arrives with a scope and create: true. A scope on its
+  // own filters the list. Each params object is handled once.
+  const handledParams = useRef<object | null>(null);
+  useEffect(() => {
+    const params = route?.params;
+    if (!params || params === handledParams.current || (!params.scope && !params.create)) return;
+    handledParams.current = params;
+    if (params.create) {
+      openGoalModal(params.scope);
+      navigation?.setParams?.({ create: undefined });
+    } else if (params.scope) {
+      setInsightScope(params.scope);
+    }
+  }, [route?.params, openGoalModal, navigation, setInsightScope]);
+
+  const changeGoalScope = (scope: SpaceScope) => {
+    setGoalScope(scope);
+    // New goals follow the chosen space's usual month, like picking a tier does
+    if (!editingGoalId) setGoalTarget(tierTargetText(selectedTier, scope));
+  };
 
   const handleCreateGoal = async () => {
     const target = Number.parseFloat(goalTarget);
@@ -112,16 +228,30 @@ const ProgressScreen = () => {
       Alert.alert('Check your target', 'Enter a monthly limit greater than zero.');
       return;
     }
+    if (editingGoalId) {
+      try {
+        await updateGoal(editingGoalId, { target, scope: goalScope });
+      } catch (error) {
+        Alert.alert('Check your goal', error instanceof Error ? error.message : 'Could not save the goal.');
+        return;
+      }
+      closeGoalModal(); setGoalTarget('');
+      return;
+    }
     if (!Number.isFinite(duration) || duration < 1) {
       Alert.alert('Check the duration', 'Enter a whole number of at least one day.');
       return;
     }
-    await addGoal({
-      type: goalType, target,
-      deadline: addDays(new Date(), duration).toISOString(),
-    });
+    try {
+      await addGoal({
+        type: goalType, target, scope: goalScope,
+        deadline: addDays(new Date(), duration).toISOString(),
+      });
+    } catch (error) {
+      Alert.alert('Check your goal', error instanceof Error ? error.message : 'Could not create the goal.');
+      return;
+    }
     if (awardPoints) {
-      const tierXp = GOAL_TIERS.find(t => t.tier === selectedTier)?.xp || 30;
       await awardPoints(`goal-create-${Date.now()}`, 15, `Set ${GOAL_TIERS.find(t => t.tier === selectedTier)?.label} goal`);
     }
     setShowGoalModal(false); setGoalTarget(''); setGoalDays('30');
@@ -136,6 +266,11 @@ const ProgressScreen = () => {
   }, [deleteGoal]);
 
   const unit = goalType === 'consumption' ? 'kWh' : goalType === 'cost' ? currency : 'kg';
+  const isEditing = editingGoalId !== null;
+  const scopeUsual = showGoalModal && goalScope.kind !== 'home' ? usualMonth(goalScope, goalType) : null;
+  const formatGoalValue = (v: number) => goalType === 'consumption'
+    ? formatEnergy(v)
+    : goalType === 'cost' ? formatCost(v, currency) : formatCO2(v);
   const keyboardAppearance = isDark ? 'dark' : 'light';
   const lastActivity = streak.lastActivityDate
     ? format(new Date(streak.lastActivityDate), 'MMM dd, yyyy')
@@ -214,7 +349,7 @@ const ProgressScreen = () => {
             label="New goal"
             hint="Opens the form to create a monthly goal"
             style={s.addBtnTarget}
-            onPress={openGoalModal}
+            onPress={() => openGoalModal()}
           >
             <View style={s.addBtn}>
               <Text style={s.addBtnTxt}>+ New</Text>
@@ -222,7 +357,29 @@ const ProgressScreen = () => {
           </AccessibleTouchable>
         </View>
         <Text style={s.sectionCaption}>Goals are monthly limits. Progress updates as your energy profile changes.</Text>
-        {goalItems.length === 0 ? (
+        {/* Shared scope: also filters Dashboard, Trends and Reports. Hidden in homes without rooms. */}
+        <ScopePicker bound style={s.scopeRow} />
+        {filterScope.kind !== 'home' && goals.length > 0 ? (
+          <Text style={s.filterCaption}>
+            {filterScope.kind === 'floor'
+              ? `Showing goals for ${filterLabel} and its rooms. Pick Whole home to see every goal.`
+              : `Showing goals for ${filterLabel}. Pick Whole home to see every goal.`}
+          </Text>
+        ) : null}
+        {goals.length > 0 && goalItems.length === 0 ? (
+          <EmptyState
+            variant="inline"
+            icon="🎯"
+            title={`No goals for ${filterLabel}`}
+            body={`Set a monthly limit just for ${filterLabel}. It counts only that space's share of each day.`}
+            primaryAction={{
+              label: `Set a goal for ${filterLabel}`,
+              hint: 'Opens the form to create a monthly goal',
+              onPress: () => openGoalModal(filterScope),
+            }}
+            style={s.emptyCard}
+          />
+        ) : goalItems.length === 0 ? (
           <EmptyState
             variant="inline"
             icon="🎯"
@@ -231,17 +388,18 @@ const ProgressScreen = () => {
             primaryAction={{
               label: 'Create a goal',
               hint: 'Opens the form to create a monthly goal',
-              onPress: openGoalModal,
+              onPress: () => openGoalModal(),
             }}
             style={s.emptyCard}
           />
-        ) : goalItems.map(({ goal, meta, pct, value, targetValue, due, summaryLabel, footerLabel }) => (
+        ) : goalItems.map(({ goal, meta, pct, value, targetValue, due, measured, summaryLabel, footerLabel }) => (
           <View key={goal.id} style={s.goalCard}>
             <View accessible accessibilityLabel={summaryLabel}>
               <View style={s.goalTop}>
                 <Text style={s.goalType}>{meta.icon} {meta.label}</Text>
                 {goal.isAchieved && <View style={s.achievedBadge}><Text style={s.achievedTxt}>ACHIEVED</Text></View>}
               </View>
+              <GoalScopePill scope={goal.scope} style={s.goalScope} />
               <Text style={s.goalTargetTxt}>Monthly limit: {targetValue}</Text>
             </View>
             <View
@@ -257,14 +415,30 @@ const ProgressScreen = () => {
               <Text style={s.goalPct}>{value} used</Text>
               <Text style={s.goalDeadline}>Due {due}</Text>
             </View>
-            <AccessibleTouchable
-              label={`Remove ${meta.spoken} goal`}
-              hint="Asks for confirmation before deleting"
-              style={s.goalDel}
-              onPress={() => confirmDeleteGoal(goal.id, goal.type)}
-            >
-              <Text style={s.goalDelTxt}>Remove</Text>
-            </AccessibleTouchable>
+            {measured ? (
+              <View style={s.measuredRow} accessible accessibilityLabel={measured.text}>
+                <BasisPill basis={measured.basis} />
+                <Text style={s.measuredTxt}>{measured.text}</Text>
+              </View>
+            ) : null}
+            <View style={s.goalActions}>
+              <AccessibleTouchable
+                label={`Edit ${meta.spoken} goal`}
+                hint="Opens the form to change the limit or what the goal covers"
+                style={[s.goalAction, s.goalEdit]}
+                onPress={() => openEditGoal(goal)}
+              >
+                <Text style={s.goalEditTxt}>Edit</Text>
+              </AccessibleTouchable>
+              <AccessibleTouchable
+                label={`Remove ${meta.spoken} goal`}
+                hint="Asks for confirmation before deleting"
+                style={[s.goalAction, s.goalDel]}
+                onPress={() => confirmDeleteGoal(goal.id, goal.type)}
+              >
+                <Text style={s.goalDelTxt}>Remove</Text>
+              </AccessibleTouchable>
+            </View>
           </View>
         ))}
       </View>
@@ -338,67 +512,98 @@ const ProgressScreen = () => {
       <Modal visible={showGoalModal} animationType="slide" transparent onRequestClose={closeGoalModal}>
         <View style={s.modalOverlay}>
           <View style={s.modalContent} accessibilityViewIsModal>
-            <Text style={s.modalTitle} accessibilityRole="header">Create Goal</Text>
-            <Text style={s.modalLabel}>Type</Text>
-            <View style={s.typeRow} accessibilityRole="radiogroup" accessibilityLabel="Goal type">
-              {GOAL_TYPES.map((t) => {
-                const selected = goalType === t;
-                return (
-                  <AccessibleTouchable
-                    key={t}
-                    role="radio"
-                    label={GOAL_TYPE_META[t].spoken}
-                    accessibilityState={{ checked: selected }}
-                    style={[s.typeBtn, selected && s.typeBtnActive]}
-                    onPress={() => setGoalType(t)}
-                  >
-                    <Text style={[s.typeBtnTxt, selected && s.typeBtnTxtActive]}>
-                      {GOAL_TYPE_META[t].label}
+            {/* Scrolls on short screens now that the form can also pick a room or floor */}
+            <ScrollView contentContainerStyle={s.modalScroll} keyboardShouldPersistTaps="handled">
+              <Text style={s.modalTitle} accessibilityRole="header">{isEditing ? 'Edit Goal' : 'Create Goal'}</Text>
+              {isEditing ? null : (
+                <>
+                  <Text style={s.modalLabel}>Type</Text>
+                  <View style={s.typeRow} accessibilityRole="radiogroup" accessibilityLabel="Goal type">
+                    {GOAL_TYPES.map((t) => {
+                      const selected = goalType === t;
+                      return (
+                        <AccessibleTouchable
+                          key={t}
+                          role="radio"
+                          label={GOAL_TYPE_META[t].spoken}
+                          accessibilityState={{ checked: selected }}
+                          style={[s.typeBtn, selected && s.typeBtnActive]}
+                          onPress={() => setGoalType(t)}
+                        >
+                          <Text style={[s.typeBtnTxt, selected && s.typeBtnTxtActive]}>
+                            {GOAL_TYPE_META[t].label}
+                          </Text>
+                        </AccessibleTouchable>
+                      );
+                    })}
+                  </View>
+                </>
+              )}
+              {hasSpaces ? (
+                <>
+                  <Text style={s.modalLabel} accessible={false} importantForAccessibility="no">Applies to</Text>
+                  <ScopePicker value={goalScope} onChange={changeGoalScope} contentStyle={s.formScopeRow} />
+                  {goalScope.kind !== 'home' ? (
+                    <Text style={s.formHint}>
+                      Counts only {scopeLabel(goalScope, rooms, floors)}'s share of each day.
+                      {scopeUsual !== null && scopeUsual > 0 ? ` Its usual month is about ${formatGoalValue(scopeUsual)} (estimate).` : ''}
                     </Text>
-                  </AccessibleTouchable>
-                );
-              })}
-            </View>
-            <Text style={s.modalLabel}>Difficulty & XP Tier</Text>
-            <View style={s.tierRow}>
-              {GOAL_TIERS.map((t) => {
-                const active = selectedTier === t.tier;
-                return (
-                  <AccessibleTouchable
-                    key={t.tier}
-                    label={`${t.label}, earns ${t.xp} XP`}
-                    style={[s.tierBtn, active && s.tierBtnActive]}
-                    onPress={() => {
-                      setSelectedTier(t.tier);
-                      const targetVal = getTierTarget(t.tier);
-                      setGoalTarget(targetVal.toFixed(1));
-                    }}
-                  >
-                    <Text style={[s.tierBtnText, active && s.tierBtnTextActive]}>{t.label}</Text>
-                    <Text style={[s.tierXpText, active && s.tierXpTextActive]}>+{t.xp} XP</Text>
-                  </AccessibleTouchable>
-                );
-              })}
-            </View>
+                  ) : null}
+                </>
+              ) : null}
+              {isEditing ? null : (
+                <>
+                  <Text style={s.modalLabel}>Difficulty & XP Tier</Text>
+                  <View style={s.tierRow}>
+                    {GOAL_TIERS.map((t) => {
+                      const active = selectedTier === t.tier;
+                      return (
+                        <AccessibleTouchable
+                          key={t.tier}
+                          label={`${t.label}, earns ${t.xp} XP`}
+                          style={[s.tierBtn, active && s.tierBtnActive]}
+                          onPress={() => {
+                            setSelectedTier(t.tier);
+                            setGoalTarget(tierTargetText(t.tier, goalScope));
+                          }}
+                        >
+                          <Text style={[s.tierBtnText, active && s.tierBtnTextActive]}>{t.label}</Text>
+                          <Text style={[s.tierXpText, active && s.tierXpTextActive]}>+{t.xp} XP</Text>
+                        </AccessibleTouchable>
+                      );
+                    })}
+                  </View>
+                </>
+              )}
 
-            <Text style={s.modalLabel}>Target ({unit})</Text>
-            <TextInput style={s.modalInput} value={goalTarget} onChangeText={setGoalTarget}
-              keyboardType="decimal-pad" placeholder="e.g., 50" placeholderTextColor={colors.textMuted}
-              keyboardAppearance={keyboardAppearance} accessibilityLabel={`Target (${unit})`} />
-            <Text style={s.modalLabel}>Duration (days)</Text>
-            <TextInput style={s.modalInput} value={goalDays} onChangeText={setGoalDays}
-              keyboardType="number-pad" placeholder="30" placeholderTextColor={colors.textMuted}
-              keyboardAppearance={keyboardAppearance} accessibilityLabel="Duration (days)" />
-            <View style={s.modalBtns}>
-              <AccessibleTouchable label="Cancel" hint="Closes the form without creating a goal" style={s.cancelBtn} onPress={closeGoalModal}>
-                <Text style={s.cancelTxt}>Cancel</Text>
-              </AccessibleTouchable>
-              <AccessibleTouchable label="Create goal" onPress={handleCreateGoal}>
-                <LinearGradient colors={ctaGradient} style={s.createBtn}>
-                  <Text style={s.createTxt}>Create</Text>
-                </LinearGradient>
-              </AccessibleTouchable>
-            </View>
+              <Text style={s.modalLabel}>Target ({unit})</Text>
+              <TextInput style={s.modalInput} value={goalTarget} onChangeText={setGoalTarget}
+                keyboardType="decimal-pad" placeholder="e.g., 50" placeholderTextColor={colors.textMuted}
+                keyboardAppearance={keyboardAppearance} accessibilityLabel={`Target (${unit})`} />
+              {isEditing ? null : (
+                <>
+                  <Text style={s.modalLabel}>Duration (days)</Text>
+                  <TextInput style={s.modalInput} value={goalDays} onChangeText={setGoalDays}
+                    keyboardType="number-pad" placeholder="30" placeholderTextColor={colors.textMuted}
+                    keyboardAppearance={keyboardAppearance} accessibilityLabel="Duration (days)" />
+                </>
+              )}
+              <View style={s.modalBtns}>
+                <AccessibleTouchable
+                  label="Cancel"
+                  hint={isEditing ? 'Closes the form without saving changes' : 'Closes the form without creating a goal'}
+                  style={s.cancelBtn}
+                  onPress={closeGoalModal}
+                >
+                  <Text style={s.cancelTxt}>Cancel</Text>
+                </AccessibleTouchable>
+                <AccessibleTouchable label={isEditing ? 'Save goal' : 'Create goal'} onPress={handleCreateGoal}>
+                  <LinearGradient colors={ctaGradient} style={s.createBtn}>
+                    <Text style={s.createTxt}>{isEditing ? 'Save' : 'Create'}</Text>
+                  </LinearGradient>
+                </AccessibleTouchable>
+              </View>
+            </ScrollView>
           </View>
         </View>
       </Modal>
@@ -537,8 +742,18 @@ const createStyles = (c: ThemeColors) => {
     goalFooter: { flexDirection: 'row', justifyContent: 'space-between', marginTop: 8 },
     goalPct: { ...Typography.label, color: c.primaryText },
     goalDeadline: { ...Typography.bodySmall, color: c.textSecondary },
-    goalDel: { marginTop: 10, paddingVertical: 8, alignItems: 'center', backgroundColor: c.dangerSoft, borderRadius: Radius.sm },
+    goalScope: { alignSelf: 'flex-start', marginBottom: 8 },
+    measuredRow: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginTop: 10 },
+    measuredTxt: { ...Typography.bodySmall, color: c.textSecondary, flexShrink: 1 },
+    goalActions: { flexDirection: 'row', gap: 8, marginTop: 10 },
+    goalAction: { flex: 1, paddingVertical: 8, alignItems: 'center', borderRadius: Radius.sm },
+    goalEdit: { backgroundColor: c.primarySoft },
+    goalEditTxt: { ...Typography.labelSmall, color: c.primaryText },
+    goalDel: { backgroundColor: c.dangerSoft },
     goalDelTxt: { ...Typography.labelSmall, color: c.dangerText },
+    // Bleeds to the screen edges; the picker pads its own row
+    scopeRow: { marginHorizontal: -Spacing.page, marginBottom: 12 },
+    filterCaption: { ...Typography.bodySmall, color: c.textSecondary, lineHeight: 18, marginBottom: 12 },
 
     badgeGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 12 },
     badgeCard: { width: '47%', backgroundColor: c.card, borderRadius: Radius.card, padding: 16, alignItems: 'center', ...Shadows.sm },
@@ -559,7 +774,10 @@ const createStyles = (c: ThemeColors) => {
     statVal: { ...Typography.statSmall, color: c.primaryText },
 
     modalOverlay: { flex: 1, backgroundColor: c.overlay, justifyContent: 'center', alignItems: 'center' },
-    modalContent: { backgroundColor: c.card, borderRadius: Radius.xl, padding: 24, width: '88%', maxWidth: 400 },
+    modalContent: { backgroundColor: c.card, borderRadius: Radius.xl, width: '88%', maxWidth: 400, maxHeight: '90%', overflow: 'hidden' },
+    modalScroll: { padding: 24 },
+    formScopeRow: { paddingHorizontal: 0 },
+    formHint: { ...Typography.bodySmall, color: c.textSecondary, lineHeight: 18, marginTop: 8 },
     modalTitle: { ...Typography.h1, color: c.text, textAlign: 'center', marginBottom: 20 },
     modalLabel: { ...Typography.label, color: c.textSecondary, marginTop: 14, marginBottom: 6 },
     typeRow: { flexDirection: 'row', gap: 8 },

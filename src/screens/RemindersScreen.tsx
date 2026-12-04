@@ -1,4 +1,4 @@
-import React, { useCallback, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Alert,
   Linking,
@@ -14,11 +14,15 @@ import LinearGradient from 'react-native-linear-gradient';
 import AccessibleTouchable from '../components/AccessibleTouchable';
 import EmptyState from '../components/EmptyState';
 import FocusAwareStatusBar from '../components/FocusAwareStatusBar';
+import RoomPicker from '../components/RoomPicker';
+import { Pill, Segmented } from '../components/ui';
 import { useEnergy } from '../context/EnergyContext';
 import { ThemeColors, useTheme, useThemedStyles } from '../context/ThemeContext';
 import NotificationService from '../services/NotificationService';
 import { useNotificationStatus } from '../services/notifications/useNotificationSync';
+import { useEnergyStore } from '../store/energyStore';
 import { Radius, Shadows, Spacing, Typography } from '../theme';
+import { applianceLabel } from '../utils/spaces';
 
 
 interface RoutineTemplate {
@@ -75,6 +79,9 @@ const ALL_DAYS = [0, 1, 2, 3, 4, 5, 6];
 
 const DAYS = DAY_NAMES.map((name, value) => ({ name, value, label: name[0] }));
 
+/** What a reminder is about: the whole routine, one room, or one appliance. */
+type ReminderTarget = 'general' | 'room' | 'appliance';
+
 /** "Every day", or the selected days as short names ("Mon, Wed") or full names when `long`. */
 const formatSchedule = (days: number[], long = false) => {
   if (days.length === 7) return 'Every day';
@@ -82,9 +89,10 @@ const formatSchedule = (days: number[], long = false) => {
   return days.map((day) => (long ? DAY_NAMES[day] : DAY_NAMES[day]?.slice(0, 3))).join(', ');
 };
 
-const RemindersScreen = () => {
-  const { appliances, reminders, settings, addReminder, updateReminder, deleteReminder } = useEnergy(
+const RemindersScreen = ({ route }: any) => {
+  const { appliances, rooms, reminders, settings, addReminder, updateReminder, deleteReminder } = useEnergy(
     'appliances',
+    'rooms',
     'reminders',
     'settings',
     'addReminder',
@@ -100,12 +108,21 @@ const RemindersScreen = () => {
   const [time, setTime] = useState('20:00');
   const [days, setDays] = useState<number[]>(() => [...ALL_DAYS]);
   const [applianceId, setApplianceId] = useState<string | undefined>();
+  const [target, setTarget] = useState<ReminderTarget>('general');
+  const [roomId, setRoomId] = useState<string | undefined>();
+  const prefillRoomId: string | undefined = route?.params?.roomId;
 
   const activeCount = useMemo(() => reminders.filter((reminder) => reminder.isActive).length, [reminders]);
   const applianceNames = useMemo(
-    () => new Map(appliances.map((appliance) => [appliance.id, appliance.name])),
-    [appliances],
+    () => new Map(appliances.map((appliance) => [appliance.id, applianceLabel(appliance, rooms)])),
+    [appliances, rooms],
   );
+  const roomsById = useMemo(() => new Map(rooms.map((room) => [room.id, room])), [rooms]);
+  const targetOptions = useMemo(() => [
+    { key: 'general' as const, label: 'General' },
+    { key: 'room' as const, label: 'Room' },
+    ...(appliances.length > 0 ? [{ key: 'appliance' as const, label: 'Appliance' }] : []),
+  ], [appliances.length]);
   const exactAlarmDenied = settings.notificationsEnabled && reminderStatus === 'exact-alarm-denied';
 
   const resetForm = useCallback(() => {
@@ -114,7 +131,18 @@ const RemindersScreen = () => {
     setTime('20:00');
     setDays([...ALL_DAYS]);
     setApplianceId(undefined);
+    setTarget('general');
+    setRoomId(undefined);
   }, []);
+
+  // Opened from a room: start a reminder already aimed at that room
+  useEffect(() => {
+    if (!prefillRoomId || !useEnergyStore.getState().rooms.some((room) => room.id === prefillRoomId)) return;
+    setTarget('room');
+    setRoomId(prefillRoomId);
+    setApplianceId(undefined);
+    setShowModal(true);
+  }, [prefillRoomId]);
 
   const openModal = useCallback(() => setShowModal(true), []);
   const hideModal = useCallback(() => setShowModal(false), []);
@@ -148,6 +176,15 @@ const RemindersScreen = () => {
       Alert.alert('Choose a day', 'Select at least one day for this reminder.');
       return;
     }
+    const targetRoomId = target === 'room' && roomId && roomsById.has(roomId) ? roomId : undefined;
+    if (target === 'room' && !targetRoomId) {
+      Alert.alert('Choose a room', 'Pick the room this reminder is about, or choose General.');
+      return;
+    }
+    if (target === 'appliance' && !applianceId) {
+      Alert.alert('Choose an appliance', 'Pick the appliance this reminder is about, or choose General.');
+      return;
+    }
 
     await addReminder({
       title: title.trim(),
@@ -155,7 +192,8 @@ const RemindersScreen = () => {
       time,
       days,
       isActive: true,
-      applianceId,
+      applianceId: target === 'appliance' ? applianceId : undefined,
+      ...(targetRoomId ? { roomId: targetRoomId } : {}),
     });
     resetForm();
     setShowModal(false);
@@ -276,13 +314,14 @@ const RemindersScreen = () => {
           </View>
         ) : reminders.map((reminder) => {
           const applianceName = reminder.applianceId ? applianceNames.get(reminder.applianceId) : undefined;
+          const room = reminder.roomId ? roomsById.get(reminder.roomId) : undefined;
           return (
             <View key={reminder.id} style={[s.reminderCard, !reminder.isActive && s.reminderInactive]}>
               <View style={s.reminderHeader}>
                 <View
                   style={s.reminderSummary}
                   accessible
-                  accessibilityLabel={`${reminder.title}, ${reminder.time}, ${formatSchedule(reminder.days, true)}`}
+                  accessibilityLabel={`${reminder.title}, ${reminder.time}, ${formatSchedule(reminder.days, true)}${room ? `, for ${room.name}` : ''}`}
                 >
                   <View style={s.timeBadge}><Text style={s.timeText}>{reminder.time}</Text></View>
                   <View style={s.reminderInfo}>
@@ -301,7 +340,13 @@ const RemindersScreen = () => {
               </View>
               <Text style={s.reminderMessage}>{reminder.message}</Text>
               <View style={s.reminderFooter}>
-                <Text style={s.applianceText}>{applianceName ? `For ${applianceName}` : 'General energy routine'}</Text>
+                {room ? (
+                  <View style={s.roomTarget}>
+                    <Pill label={room.name} icon={room.icon || 'door'} tone="info" />
+                  </View>
+                ) : (
+                  <Text style={s.applianceText}>{applianceName ? `For ${applianceName}` : 'General energy routine'}</Text>
+                )}
                 <AccessibleTouchable
                   label={`Delete ${reminder.title}`}
                   hint="Asks for confirmation before removing this reminder"
@@ -391,42 +436,35 @@ const RemindersScreen = () => {
                 })}
               </View>
 
-              {appliances.length > 0 && (
-                <>
-                  <Text style={s.fieldLabel}>Appliance (optional)</Text>
-                  <ScrollView horizontal showsHorizontalScrollIndicator={false} style={s.applianceScroll}>
-                    <AccessibleTouchable
-                      role="radio"
-                      label="General"
-                      hint="Not linked to a specific appliance"
-                      accessibilityState={{ checked: !applianceId }}
-                      style={s.chipTarget}
-                      onPress={() => setApplianceId(undefined)}
-                    >
-                      <View style={[s.applianceChip, !applianceId && s.applianceChipActive]}>
-                        <Text style={[s.applianceChipText, !applianceId && s.applianceChipTextActive]}>General</Text>
-                      </View>
-                    </AccessibleTouchable>
-                    {appliances.map((appliance) => {
-                      const selected = applianceId === appliance.id;
-                      return (
-                        <AccessibleTouchable
-                          key={appliance.id}
-                          role="radio"
-                          label={appliance.name}
-                          hint="Links this reminder to the appliance"
-                          accessibilityState={{ checked: selected }}
-                          style={s.chipTarget}
-                          onPress={() => setApplianceId(appliance.id)}
-                        >
-                          <View style={[s.applianceChip, selected && s.applianceChipActive]}>
-                            <Text style={[s.applianceChipText, selected && s.applianceChipTextActive]}>{appliance.name}</Text>
-                          </View>
-                        </AccessibleTouchable>
-                      );
-                    })}
-                  </ScrollView>
-                </>
+              <Text style={s.fieldLabel}>About</Text>
+              <Segmented options={targetOptions} value={target} onChange={setTarget} />
+              {target === 'room' && (
+                <View style={s.targetPicker}>
+                  <RoomPicker value={roomId} onChange={(id) => setRoomId(id ?? undefined)} label="Which room" compact />
+                </View>
+              )}
+              {target === 'appliance' && appliances.length > 0 && (
+                <ScrollView horizontal showsHorizontalScrollIndicator={false} style={[s.applianceScroll, s.targetPicker]}>
+                  {appliances.map((appliance) => {
+                    const selected = applianceId === appliance.id;
+                    const label = applianceNames.get(appliance.id) ?? appliance.name;
+                    return (
+                      <AccessibleTouchable
+                        key={appliance.id}
+                        role="radio"
+                        label={label}
+                        hint="Links this reminder to the appliance"
+                        accessibilityState={{ checked: selected }}
+                        style={s.chipTarget}
+                        onPress={() => setApplianceId(appliance.id)}
+                      >
+                        <View style={[s.applianceChip, selected && s.applianceChipActive]}>
+                          <Text style={[s.applianceChipText, selected && s.applianceChipTextActive]}>{label}</Text>
+                        </View>
+                      </AccessibleTouchable>
+                    );
+                  })}
+                </ScrollView>
               )}
 
               <AccessibleTouchable label="Save reminder" activeOpacity={0.85} onPress={createReminder}>
@@ -544,6 +582,8 @@ const createStyles = (c: ThemeColors) => StyleSheet.create({
   reminderMessage: { ...Typography.bodyMedium, color: c.textSecondary, marginTop: 14, lineHeight: 20 },
   reminderFooter: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginTop: 13, borderTopWidth: 1, borderTopColor: c.divider },
   applianceText: { ...Typography.bodySmall, color: c.textSecondary, flex: 1, marginRight: 12 },
+  roomTarget: { flex: 1, marginRight: 12 },
+  targetPicker: { marginTop: 12 },
   deleteButton: { alignItems: 'flex-end' },
   deleteText: { ...Typography.labelSmall, color: c.dangerText },
   modalOverlay: { flex: 1, justifyContent: 'flex-end', backgroundColor: c.overlay },

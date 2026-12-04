@@ -73,6 +73,7 @@ const FEATURE_TILES: Record<HubArea, FeatureTile[]> = {
     { title: 'Daily log', description: 'Confirm how long devices ran, or enter a meter reading.', screen: 'DailyLog', accent: 'primary', tag: 'DAILY' },
     { title: 'Add appliance', description: 'Add a device with power and usage details.', screen: 'AddAppliance', accent: 'success' },
     { title: 'Live audit', description: 'Compare devices and switch tracking on or off.', screen: 'Audit', accent: 'info' },
+    { title: 'Rooms & floors', description: 'See what each room and floor uses, and organise devices by room.', screen: 'Rooms', accent: 'info', tag: 'ROOMS' },
     { title: 'Home energy map', description: 'Assign devices to rooms and spot hotspots.', screen: 'Map', accent: 'accent' },
     { title: 'Smart plugs & relays', description: 'Virtual plugs driven by appliances, Shelly local, and Home Assistant.', screen: 'SmartHome', accent: 'success', tag: 'LIVE' },
     { title: 'Solar + biomass planner', description: 'Size a rural mini-grid with solar, biomass, storage, and a dispatchable generator.', screen: 'HybridRenewable', accent: 'warning', tag: 'PLAN' },

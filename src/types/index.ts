@@ -13,6 +13,8 @@ export interface Appliance {
   /** Latest wattage measured by a linked smart plug (never overwrites powerRating). */
   measuredWatts?: number;
   measuredAt?: string;
+  /** Room this appliance is in (source of truth). Frozen into each day's record snapshot. */
+  roomId?: string;
 }
 
 export type HardwareProvider = 'home-assistant' | 'shelly' | 'virtual';
@@ -84,6 +86,11 @@ export interface UsageRecord {
   /** Nobody was home: the day is kept as a real measurement but never counts as a saving or a typical day. */
   away?: boolean;
   note?: string;
+  /**
+   * Appliance ids whose hours the user actually confirmed that day (room-by-room logging).
+   * Absent = all of them (legacy / full-home log).
+   */
+  confirmedAppliances?: string[];
 }
 
 /** A cumulative reading from the utility meter (kWh). */
@@ -132,6 +139,10 @@ export interface EnergyTip {
   potentialSavings: number; // kWh per month
   priority: 'high' | 'medium' | 'low';
   isPersonalized: boolean;
+  /** The appliance this tip is about (when it is about one). */
+  applianceId?: string;
+  /** The room this tip is about (room-level tips, or the room of `applianceId`). */
+  roomId?: string;
 }
 
 export interface Reminder {
@@ -141,7 +152,9 @@ export interface Reminder {
   time: string; // HH:MM format
   days: number[]; // 0-6, where 0 is Sunday
   isActive: boolean;
+  /** A reminder targets General (neither), one room, or one appliance. */
   applianceId?: string;
+  roomId?: string;
 }
 
 export interface MonthlyReport {
@@ -176,6 +189,8 @@ export interface UserGoal {
   /** Days in the period that have a logged or metered record. */
   loggedDays?: number;
   title?: string;
+  /** What the goal covers. Absent = whole home. */
+  scope?: SpaceScope;
 }
 
 // Alias for compatibility with services
@@ -215,8 +230,11 @@ export interface WeatherData {
   humidity: number;
   season: 'spring' | 'summer' | 'fall' | 'winter';
   location: string;
-  /** live: fetched just now; cached: the last good reading kept for offline use (see fetchedAt). */
-  source: 'live' | 'cached';
+  /**
+   * live: fetched just now; cached: the last good reading kept for offline use (see fetchedAt);
+   * fallback: seasonal guess when nothing was ever fetched (shown as an estimate).
+   */
+  source: 'live' | 'cached' | 'fallback';
   /** ISO time the reading was fetched. */
   fetchedAt?: string;
   latitude?: number;
@@ -237,7 +255,7 @@ export interface ChatMessage {
   suggestions?: string[];
   source?: 'gemini' | 'local' | 'system';
   /** An action the assistant offered or performed (e.g. switching an appliance off). */
-  action?: { type: string; label: string; done?: boolean; payload?: Record<string, unknown> };
+  action?: { type: string; label: string; done?: boolean; payload?: Record<string, unknown>; description?: string };
   /** Model that produced a Gemini reply. */
   model?: string;
 }
@@ -304,16 +322,41 @@ export interface HouseholdData {
   insightState?: InsightState;
   certificates?: SavingsCertificate[];
   bills?: UtilityBill[];
+  floors?: Floor[];
 }
 
 // New types for additional features
 
+/** A user-named level of the home ("Ground floor", "Upstairs"...). Rooms may belong to one. */
+export interface Floor {
+  id: string;
+  name: string;
+  /** Display order, 0 = lowest. */
+  order: number;
+  createdAt: string;
+}
+
 export interface Room {
   id: string;
   name: string;
-  appliances: string[]; // appliance IDs
-  position: { x: number; y: number }; // for map visualization
+  /**
+   * Legacy/compat copy of the appliance ids in this room, always rebuilt from Appliance.roomId.
+   * Older app builds and backup validators require it.
+   */
+  appliances: string[];
+  position: { x: number; y: number }; // for map visualization (required by shipped backup validators)
+  floorId?: string;
+  /** MaterialCommunityIcons name chosen by the user (optional). */
+  icon?: string;
+  order?: number;
+  createdAt?: string;
 }
+
+/** What a goal, challenge, filter or summary covers. Absent = whole home. */
+export type SpaceScope =
+  | { kind: 'home' }
+  | { kind: 'floor'; floorId: string }
+  | { kind: 'room'; roomId: string };
 
 export interface EnergyHotspot {
   roomId: string;
@@ -381,6 +424,8 @@ export interface Challenge {
   completedAt?: string;
   /** Points awarded on completion. */
   points?: number;
+  /** What an energy/cost challenge covers. Absent = whole home (streak/custom are always home). */
+  scope?: SpaceScope;
 }
 
 export interface DailySnapshot {
